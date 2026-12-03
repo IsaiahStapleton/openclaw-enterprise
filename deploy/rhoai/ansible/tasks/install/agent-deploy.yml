@@ -1,6 +1,10 @@
+# The occ CLI's default request timeout is 30 seconds. A first deploy runs admission,
+# workspace provisioning and the startup model check before it responds, and only then
+# is the revision committed: a client timeout aborts the request with no revision
+# created. The CLI therefore gets 15 minutes here, and the wait below resolves the rest.
 - name: Deploy the Agent
   ansible.builtin.command:
-    argv: ["{{ occ_cli }}", agent, deploy, "{{ occ_agent_id }}", -o, json]
+    argv: ["{{ occ_cli }}", agent, deploy, "{{ occ_agent_id }}", -o, json, --timeout-seconds, "900"]
   environment: "{{ occ_agent_env }}"
   register: occ_agent_deploy
 
