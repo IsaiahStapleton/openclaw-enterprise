@@ -136,7 +136,7 @@ helm get values openshell-gateway -n openshell-system -o yaml \
   test -s "$DASHBOARD_INPUT_DIRECTORY/gateway-values-before.yaml" &&
   yq -e '.' "$DASHBOARD_INPUT_DIRECTORY/gateway-values-before.yaml" >/dev/null &&
   helm upgrade openshell-gateway \
-    "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-0.1.10.tgz" \
+    "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-0.1.11.tgz" \
     --namespace openshell-system \
     -f "$DASHBOARD_INPUT_DIRECTORY/gateway-values-before.yaml" \
     -f "$DASHBOARD_INPUT_DIRECTORY/gateway-oidc-values.yaml" \

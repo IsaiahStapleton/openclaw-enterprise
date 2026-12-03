@@ -1,4 +1,4 @@
-# OpenShift test-cluster profile for the pinned OpenShell v0.1.10 chart.
+# OpenShift test-cluster profile for the pinned OpenShell v0.1.11 chart.
 # The plaintext, unauthenticated gateway is for isolated single-tenant clusters.
 # Its NetworkPolicy boundary matches namespace and pod labels, and labels are not
 # an authentication boundary: a user who can set them can reach the gateway.
@@ -17,8 +17,10 @@ server:
       workspaceMode: operator
       operatorNamespaceLabel: openshell.ai/openclaw-workspace=true
 # OpenShell 0.1.5 rejects Sandbox template labels unless the operator allows them.
-# Images: Red Hat Konflux builds of the v0.1.10-rhaiv.0 midstream release
-# (opendatahub-io/openshell), published on quay.io/opendatahub.
+# Images: upstream OpenShell 0.1.11 builds (ai-openshell/openshell), published on
+# quay.io/ai-openshell. 0.1.11 resolves clock ticks without rustix auxv init
+# (openshell#6076), fixing the sandbox network broker panic on RHEL 9 kernels that
+# every v0.1.10 rhaiv build still carries.
 gatewayConfig:
   openshell.drivers.kubernetes:
     allowed_pod_labels:
@@ -42,15 +44,15 @@ service:
 gateway:
   image:
     registry: quay.io
-    repository: opendatahub/odh-openshell-gateway
-    digest: sha256:e4b89770ef55238cc45d9880614eda64b8ab9a76be5e6c81c63a350889eb0717
+    repository: ai-openshell/gateway
+    digest: sha256:bd9d96fe8c9dd178028e74a99f9212fc00098123bae238a25d340ad9426b646e
 sandboxRuntime:
   image:
     registry: quay.io
-    repository: opendatahub/odh-openshell-sandbox
-    digest: sha256:365d321345ea142a10d442f91bebeaf6d67dac4384b6dc29b4e72ada01a9b959
+    repository: ai-openshell/sandbox
+    digest: sha256:bb4acf54be4389e49bd51da83d6dbbd2c37e4ef889fc8e5b961f57179b7a77ae
 supervisor:
   image:
     registry: quay.io
-    repository: opendatahub/odh-openshell-supervisor
-    digest: sha256:c2c8e9d3d19a1612074df0f637078064cff45b92d35c74b116a72fb503b3c1bc
+    repository: ai-openshell/supervisor
+    digest: sha256:32be028b0d174e7e2144d3c373ff7b377110f2ed6456c51a2fbd0d66f5365820
