@@ -52,13 +52,15 @@ creates a first Agent (see [First Agent](#first-agent)).
   it (mode `0700`); the upgrade playbooks need the one the install filled.
 - A maintenance window for `upgrade.yml`.
 
-**Known issue, OpenShell 0.1.10.** With the default OpenShell pin (0.1.10)
-the sandbox network broker was observed to panic on every outbound connect on
-OpenShift 4.21 (RHEL CoreOS 9.6, kernel 5.14), so Agent deployments fail the
-startup model check (ai-openshell/openshell#6069, fixed in 0.1.11).
-OpenShift 4.22.22 also runs a RHEL 9 kernel (RHEL CoreOS 9.8, kernel 5.14);
-0.1.10 was not tried there, and 0.1.11 works. These playbooks install the
-pinned 0.1.10.
+**OpenShell pin, upstream v0.1.11.** With the v0.1.10 images the sandbox
+network broker panicked on every outbound connect on RHEL 9 kernels, so Agent
+deployments failed the startup model check (ai-openshell/openshell#6069) —
+observed on OpenShift 4.21 (RHEL CoreOS 9.6) and on 4.22.22 (RHEL CoreOS
+9.8). The fix resolves clock ticks without rustix auxv init (openshell#6076)
+and is only in the upstream 0.1.11 line: every v0.1.10 rhaiv build, including
+rhaiv.5, still panics — verified against rhaiv.5 on 4.22.22. These playbooks
+therefore install the upstream 0.1.11 chart and images, and can move back to
+the rhaiv line once it carries the fix.
 
 ## Variables file
 

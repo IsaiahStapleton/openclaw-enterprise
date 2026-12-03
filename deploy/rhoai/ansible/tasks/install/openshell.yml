@@ -24,10 +24,11 @@
   environment: "{{ occ_script_env }}"
   changed_when: false
 
-# The gateway chart must come from the same midstream commit as the pinned images; the upstream chart is a different line.
+# The gateway chart comes from the upstream repo: the broker fix (openshell#6076) is only
+# in the upstream 0.1.11 line, and no rhaiv release carries it. Chart and images stay on one line.
 - name: Download the OpenShell gateway chart source
   ansible.builtin.get_url:
-    url: "https://github.com/opendatahub-io/openshell/archive/{{ occ_openshell_chart_commit }}.tar.gz"
+    url: "https://github.com/ai-openshell/openshell/archive/{{ occ_openshell_chart_commit }}.tar.gz"
     dest: "{{ occ_input_directory }}/openshell-{{ occ_openshell_chart_commit }}.tar.gz"
     checksum: "sha256:{{ occ_openshell_chart_sha256 }}"
     mode: "0600"

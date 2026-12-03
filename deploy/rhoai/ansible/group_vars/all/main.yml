@@ -54,9 +54,9 @@ occ_run_dir: ""
 # Pins from deploy/rhoai/README.md step 2 and manifests/openshift/README.md; change a checksum only with its version.
 occ_agent_sandbox_version: v0.5.2
 occ_agent_sandbox_sha256: 230ee446d6035f631577e1c6b857f6973a8f09a0a853675d3cc34ebfe47abd6b
-occ_openshell_chart_commit: c2775b8df05619cdd57cb354ea8cd829ec79ee40
-occ_openshell_chart_sha256: 2dfc1521437c0b16175b35056cf385ffdce96203c2416932f0225406c4d96906
-occ_openshell_chart_version: 0.1.10
+occ_openshell_chart_commit: 2b03ec2d43c574ebe8df85426ddb7ceb98fc50c2
+occ_openshell_chart_sha256: 13e566a41a6afc9d813820b0cb233228147f3098811281ef8f7b7284d16c3b08
+occ_openshell_chart_version: 0.1.11
 # upgrade.yml: upgrade the Agent Sandbox controller and the OpenShell gateway to the pins above once the Agents have stopped.
 occ_upgrade_openshell: false
 occ_openshell_workspace_version: 0.1.6
