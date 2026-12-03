@@ -11,8 +11,8 @@
   register: occ_namespace_lookup
   changed_when: false
   until: occ_namespace_lookup.rc == 0 and occ_namespace_lookup.stdout | trim | length > 0
-  retries: 60
-  delay: 5
+  retries: 300
+  delay: 1
 
 - name: Record the OCC Namespace ID
   ansible.builtin.set_fact:
