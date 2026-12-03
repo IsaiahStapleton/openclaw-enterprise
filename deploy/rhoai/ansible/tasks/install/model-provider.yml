@@ -1,0 +1,23 @@
+# The guide's Agent reaches api.openai.com. A different OpenAI-compatible endpoint needs the Installation to name it as
+# the model provider and to allow the Codex executable to reach its host; neither grants access to a credential.
+- name: Set the Installation's model provider
+  ansible.builtin.command:
+    argv:
+      - yq
+      - -i
+      - >-
+        .drivers.compute.configuration.runtime.modelProvider =
+        {"protocol": strenv(MODEL_PROTOCOL), "baseUrl": strenv(MODEL_BASE_URL)} |
+        (.sandboxNetworkPolicyCeiling[] | select(.id == "codex-model-egress") | .binary) as $codex |
+        .sandboxNetworkPolicyCeiling |= (map(select(.id != "codex-custom-model-egress")) +
+        [{"id": "codex-custom-model-egress", "binary": $codex, "host": strenv(MODEL_HOST),
+          "ports": [{"from": 443, "to": 443}]}])
+      - "{{ occ_input_directory }}/installation.yaml"
+  environment:
+    MODEL_PROTOCOL: "{{ occ_model_protocol }}"
+    MODEL_BASE_URL: "{{ occ_model_base_url }}"
+    MODEL_HOST: "{{ occ_model_base_url | urlsplit('hostname') }}"
+  changed_when: false
+  when: occ_model_base_url | length > 0
+
+- ansible.builtin.import_tasks: sync-installation.yml

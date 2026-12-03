@@ -1,0 +1,62 @@
+# Bootstrap queues Namespace provisioning at once, and a Namespace that has not converged within 15 minutes is marked failed, so the grants go in as soon as the namespace exists.
+- name: Wait for the bootstrap Namespace to be assigned
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      oc get namespaces -l openclaw.dev/namespace -o json |
+      jq -er '.items | if length == 1 then .[0].metadata.labels["openclaw.dev/namespace"]
+        elif length == 0 then empty else error("Select the intended Namespace explicitly") end'
+    executable: /bin/bash
+  environment: "{{ occ_script_env }}"
+  register: occ_namespace_lookup
+  changed_when: false
+  until: occ_namespace_lookup.rc == 0 and occ_namespace_lookup.stdout | trim | length > 0
+  retries: 60
+  delay: 5
+
+- name: Record the OCC Namespace ID
+  ansible.builtin.set_fact:
+    occ_namespace_id: "{{ occ_namespace_lookup.stdout | trim }}"
+
+- name: Grant the control plane access to the tenant namespace
+  ansible.builtin.command:
+    argv: ["{{ occ_scripts_dir }}/grant-tenant-access"]
+  environment: "{{ occ_script_env | combine({'OCC_NAMESPACE': occ_namespace_id}) }}"
+  register: occ_tenant_grant
+  changed_when: "'created' in occ_tenant_grant.stdout or 'configured' in occ_tenant_grant.stdout"
+
+- name: Read the tenant Kubernetes namespace
+  ansible.builtin.command:
+    argv: [oc, get, namespaces, -l, "openclaw.dev/namespace={{ occ_namespace_id }}", -o, "jsonpath={.items[0].metadata.name}"]
+  environment: "{{ occ_script_env }}"
+  register: occ_tenant_lookup
+  changed_when: false
+
+- name: Record the tenant Kubernetes namespace
+  ansible.builtin.set_fact:
+    occ_tenant_namespace: "{{ occ_tenant_lookup.stdout | trim }}"
+
+- name: Read the Installation through the CLI
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", installation, get]
+  environment: "{{ occ_env }}"
+  register: occ_installation_get
+  changed_when: false
+
+- name: Wait for the default Namespace to report ready
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", namespace, get, "{{ occ_namespace_id }}", -o, json]
+  environment: "{{ occ_env }}"
+  register: occ_namespace_state
+  changed_when: false
+  until: >-
+    occ_namespace_state.rc == 0 and
+    (occ_namespace_state.stdout | from_json).status | default('') in ['ready', 'failed']
+  retries: 90
+  delay: 10
+  failed_when: occ_namespace_state.rc != 0
+
+# A fact, because the skipped second pass of this file would overwrite the registered result.
+- name: Record the Namespace status
+  ansible.builtin.set_fact:
+    occ_namespace_status: "{{ (occ_namespace_state.stdout | from_json).status }}"

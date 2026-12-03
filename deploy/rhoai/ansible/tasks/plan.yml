@@ -1,0 +1,73 @@
+- name: Run the offline plan, migration check and preflight
+  vars:
+    occ_expert_args: "{{ (['--'] + occ_apply_extra_args) if occ_apply_extra_args | length > 0 else [] }}"
+    # upgrade-production-images refuses migration check options other than candidate values and its timeout.
+    occ_migration_check_args: >-
+      {%- set keep = ['--candidate-values', '--timeout-seconds'] -%}
+      {%- set selection = namespace(args=[], take_value=false) -%}
+      {%- for arg in occ_apply_extra_args -%}
+        {%- if selection.take_value or arg in keep -%}
+          {%- set selection.args = selection.args + [arg] -%}
+        {%- endif -%}
+        {%- set selection.take_value = arg in keep and not selection.take_value -%}
+      {%- endfor -%}
+      {{ (['--'] + selection.args) if selection.args | length > 0 else [] }}
+  block:
+    - name: Preview the upgrade plan offline
+      ansible.builtin.command:
+        argv: "{{ [occ_cli, 'installation', 'upgrade', 'plan', '--profile', occ_profile] + occ_expert_args }}"
+        chdir: "{{ oce_release_checkout }}"
+      environment: "{{ occ_env }}"
+      register: occ_plan
+      changed_when: false
+
+    - name: Show the upgrade plan
+      ansible.builtin.debug:
+        var: occ_plan.stdout_lines
+
+    - name: Check migration history with a temporary Job
+      ansible.builtin.command:
+        argv: "{{ [occ_cli, 'installation', 'upgrade', 'migration', 'check', '--profile', occ_profile] + occ_migration_check_args }}"
+        chdir: "{{ oce_release_checkout }}"
+      environment: "{{ occ_env }}"
+      register: occ_migration_check
+      changed_when: false
+
+    - name: Show the migration check result
+      ansible.builtin.debug:
+        var: occ_migration_check.stdout_lines
+
+    - name: Rehearse the upgrade with live preflight
+      ansible.builtin.command:
+        argv: "{{ [occ_cli, 'installation', 'upgrade', 'preflight', '--profile', occ_profile] + occ_expert_args }}"
+        chdir: "{{ oce_release_checkout }}"
+      environment: "{{ occ_env }}"
+      register: occ_preflight
+      changed_when: false
+
+    - name: Show the preflight result
+      ansible.builtin.debug:
+        var: occ_preflight.stdout_lines
+
+  # The helper's own exit handler already cleans up temporary resources it owns; cleanup-preflight needs operator attestations, so it is never run here.
+  rescue:
+    - name: Find the evidence directory of the failed check
+      ansible.builtin.set_fact:
+        occ_failed_evidence: "{{ ansible_failed_result.stdout | default('') | regex_findall('^Evidence: (.+)$', multiline=True) | last | default('') }}"
+
+    - name: Stop with recovery guidance
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_task.name }} failed (exit {{ ansible_failed_result.rc | default('unknown') }}).
+          {% if occ_failed_evidence | length > 0 %}
+          Evidence: {{ occ_failed_evidence }}.
+          Inspect it with: cd {{ oce_release_checkout }} && {{ occ_cli }} installation upgrade status {{ occ_failed_evidence }}.
+          If the output reports ownership unconfirmed, cleanup incomplete, or the run was interrupted,
+          temporary Jobs, Secrets or NetworkPolicies may remain: follow
+          docs/guides/deploy/production-preflight-cleanup.md, then run
+          cleanup-preflight on that evidence yourself with its attestations
+          (-- --previous-process-settled --evidence-unrestored) only once they are true.
+          If preflight reports that retained Agent revisions require their original worker, resolve that through the
+          maintenance handoff in docs/guides/deploy/production-upgrade.md before apply.
+          {% endif %}
+          {{ ansible_failed_result.stderr | default('') }}

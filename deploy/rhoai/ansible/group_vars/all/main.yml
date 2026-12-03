@@ -1,0 +1,87 @@
+# Required, with no default: occ_input_directory, oce_release_checkout.
+# install.yml also needs occ_admin_email. Copy vars.example.yml outside the
+# repo and pass it with -e @file.
+
+oce_tooling_checkout: "{{ playbook_dir | dirname | dirname | dirname }}"
+occ_rhoai_dir: "{{ oce_tooling_checkout }}/deploy/rhoai"
+occ_scripts_dir: "{{ occ_rhoai_dir }}/scripts"
+occ_manifests_dir: "{{ occ_rhoai_dir }}/manifests/openshift"
+
+# The reviewed commit the published images must resolve to (required).
+occ_expected_rev: ""
+occ_controller_tag: latest
+occ_runtime_tag: latest
+
+# Empty derives occ.<cluster apps domain> during install; upgrades read it from the saved console-route.yaml.
+occ_console_host: ""
+occ_admin_email: ""
+# Empty picks the first two ready amd64 workers by name.
+occ_control_node: ""
+occ_agent_node: ""
+
+occ_cli: "{{ occ_rhoai_dir }}/bin/occ"
+occ_profile: "{{ occ_input_directory }}/upgrade-profile.json"
+occ_url: "https://{{ occ_console_host }}"
+occ_service_key_file: "{{ occ_input_directory }}/initial-admin-service-key.json"
+occ_kubeconfig: "{{ occ_input_directory }}/kubeconfig"
+occ_ca_bundle: ""
+occ_system_namespace: openclaw-system
+
+occ_env: >-
+  {{ {'OCC_URL': occ_url,
+      'OCC_SERVICE_KEY_FILE': occ_service_key_file,
+      'KUBECONFIG': occ_kubeconfig}
+     | combine({'OCC_CA_BUNDLE': occ_ca_bundle} if occ_ca_bundle | length > 0 else {}) }}
+
+occ_script_env:
+  KUBECONFIG: "{{ occ_kubeconfig }}"
+  OCC_INPUT_DIRECTORY: "{{ occ_input_directory }}"
+  OCE_CHECKOUT: "{{ oce_release_checkout }}"
+  OCC_BIN: "{{ occ_cli }}"
+  PUBLISHED_CONTROLLER_TAG: "{{ occ_controller_tag }}"
+  PUBLISHED_RUNTIME_TAG: "{{ occ_runtime_tag }}"
+
+occ_stopped_agents_file: "{{ occ_input_directory }}/stopped-agents.txt"
+occ_run_marker: "{{ occ_input_directory }}/ansible-upgrade-run.json"
+occ_apply_extra_args: []
+occ_confirm_outage: false
+occ_auto_resume_migration: true
+occ_auto_redeploy: false
+occ_stop_retries: 60
+occ_stop_delay: 10
+occ_run_dir: ""
+
+# Pins from deploy/rhoai/README.md step 2 and manifests/openshift/README.md; change a checksum only with its version.
+occ_agent_sandbox_version: v0.5.2
+occ_agent_sandbox_sha256: 230ee446d6035f631577e1c6b857f6973a8f09a0a853675d3cc34ebfe47abd6b
+occ_openshell_chart_commit: c2775b8df05619cdd57cb354ea8cd829ec79ee40
+occ_openshell_chart_sha256: 2dfc1521437c0b16175b35056cf385ffdce96203c2416932f0225406c4d96906
+occ_openshell_chart_version: 0.1.10
+# upgrade.yml: upgrade the Agent Sandbox controller and the OpenShell gateway to the pins above once the Agents have stopped.
+occ_upgrade_openshell: false
+occ_openshell_workspace_version: 0.1.6
+occ_openshell_workspace_sha256: 10452d43dcf24ff795239dc5daa0fffd509a16ff57739019f0ec084bb7ca37c5
+occ_envoy_gateway_version: v1.7.5
+occ_envoy_gateway_crds_digest: sha256:f952368c9543948a9637178ddf37d0f90fda2560e4e0f54b3489b700a7b817fd
+occ_envoy_gateway_digest: sha256:94a3efa254e19731a0e8093f563221c98f34d102b8fcfaf5cc37dd2f3e52739d
+
+occ_openshell_charts_dir: "{{ occ_input_directory }}/openshell-charts"
+occ_openshell_chart: "{{ occ_openshell_charts_dir }}/openshell-{{ occ_openshell_chart_version }}.tgz"
+occ_openshell_workspace_chart: "{{ occ_openshell_charts_dir }}/openshell-workspace-{{ occ_openshell_workspace_version }}.tgz"
+occ_postgres_primary_selector: postgres-operator.crunchydata.com/cluster=oce-postgres,postgres-operator.crunchydata.com/role=master
+occ_envoy_charts_dir: "{{ occ_input_directory }}/envoy-charts"
+
+# Name for the one replacement made when the bootstrap Namespace fails to provision; deleted names stay reserved.
+occ_namespace_retry_name: default-2
+
+# First Agent, skipped while occ_agent_name is empty. An empty occ_model_base_url keeps the default OpenAI endpoint.
+occ_agent_name: ""
+occ_agent_model: gpt-6-luna
+occ_model_base_url: ""
+occ_model_protocol: openai-responses
+occ_model_api_key: ""
+
+# teardown.yml refuses to run without occ_confirm_teardown=true.
+occ_confirm_teardown: false
+# Governs cert-manager and the operator CRDs; the PostgreSQL operator always goes with its namespace.
+occ_teardown_operators: true

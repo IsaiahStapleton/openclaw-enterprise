@@ -1,0 +1,244 @@
+- name: Create the Envoy chart directory
+  ansible.builtin.file:
+    path: "{{ occ_envoy_charts_dir }}"
+    state: directory
+    mode: "0700"
+
+# helm pull prints the artifact digest; comparing it pins the chart, since the OCI tag is movable.
+- name: Pull the pinned Envoy Gateway charts
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      helm pull "oci://docker.io/envoyproxy/$CHART" --version "$VERSION" --destination "$CHARTS" > "$CHARTS/$CHART.pull" 2>&1
+      if [ "$(sed -n 's/^Digest: //p' "$CHARTS/$CHART.pull")" != "$DIGEST" ]; then
+        mv "$CHARTS/$CHART-$VERSION.tgz" "$CHARTS/$CHART-$VERSION.tgz.rejected"
+        echo "Digest mismatch for $CHART $VERSION" >&2
+        exit 1
+      fi
+    executable: /bin/bash
+    creates: "{{ occ_envoy_charts_dir }}/{{ item.chart }}-{{ occ_envoy_gateway_version }}.tgz"
+  environment:
+    CHART: "{{ item.chart }}"
+    VERSION: "{{ occ_envoy_gateway_version }}"
+    DIGEST: "{{ item.digest }}"
+    CHARTS: "{{ occ_envoy_charts_dir }}"
+  loop:
+    - { chart: gateway-crds-helm, digest: "{{ occ_envoy_gateway_crds_digest }}" }
+    - { chart: gateway-helm, digest: "{{ occ_envoy_gateway_digest }}" }
+  loop_control:
+    label: "{{ item.chart }}"
+
+- name: Read the OpenShift-managed Gateway API bundle version
+  ansible.builtin.command:
+    argv:
+      - oc
+      - get
+      - crd
+      - gateways.gateway.networking.k8s.io
+      - -o
+      - 'go-template={{ "{{" }} index .metadata.annotations "gateway.networking.k8s.io/bundle-version" {{ "}}" }}'
+  environment: "{{ occ_script_env }}"
+  register: occ_gateway_api_bundle
+  changed_when: false
+
+- name: Create the Envoy Gateway namespace
+  ansible.builtin.shell:
+    cmd: set -o pipefail; oc create namespace envoy-gateway-system --dry-run=client -o yaml | oc apply -f -
+    executable: /bin/bash
+  environment: "{{ occ_script_env }}"
+  register: occ_envoy_namespace
+  changed_when: "'created' in occ_envoy_namespace.stdout"
+
+- name: Grant the Envoy controller its exact SCC access
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/routing/envoy-controller-scc-rbac.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_envoy_scc
+  changed_when: "'created' in occ_envoy_scc.stdout or 'configured' in occ_envoy_scc.stdout"
+
+# OpenShift owns the Gateway API CRDs, so only Envoy's own CRDs are installed.
+- name: Install the Envoy Gateway CRDs
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 077
+      helm template eg-crds "$CHARTS/gateway-crds-helm-$VERSION.tgz" \
+        --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true \
+        > "$OCC_INPUT_DIRECTORY/envoy-gateway-crds.yaml"
+      oc apply --server-side -f "$OCC_INPUT_DIRECTORY/envoy-gateway-crds.yaml"
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'CHARTS': occ_envoy_charts_dir, 'VERSION': occ_envoy_gateway_version}) }}"
+  changed_when: false
+
+- name: Install Envoy Gateway
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - eg
+      - "{{ occ_envoy_charts_dir }}/gateway-helm-{{ occ_envoy_gateway_version }}.tgz"
+      - -n
+      - envoy-gateway-system
+      - --skip-crds
+      - --wait
+      - --timeout
+      - 7m
+  environment: "{{ occ_script_env }}"
+  changed_when: true
+
+- name: Create the GatewayClass
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/routing/envoy-gateway-class.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_gateway_class
+  changed_when: "'created' in occ_gateway_class.stdout or 'configured' in occ_gateway_class.stdout"
+
+- name: Wait for the GatewayClass to be accepted
+  ansible.builtin.command:
+    argv: [oc, wait, --for=condition=Accepted, gatewayclass/eg, --timeout=3m]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Generate the private routing key once
+  ansible.builtin.shell:
+    cmd: umask 077; python3 -c 'import secrets; print(secrets.token_hex(32), end="")' > "$TARGET"
+    executable: /bin/bash
+    creates: "{{ occ_input_directory }}/gateway-api-key"
+  environment:
+    TARGET: "{{ occ_input_directory }}/gateway-api-key"
+
+- name: Create the private routing key Secret if it does not exist
+  ansible.builtin.shell:
+    cmd: >-
+      oc -n "$NAMESPACE" get secret occ-private-gateway-key -o name >/dev/null 2>&1 ||
+      oc -n "$NAMESPACE" create secret generic occ-private-gateway-key --from-file=occ="$OCC_INPUT_DIRECTORY/gateway-api-key"
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'NAMESPACE': occ_system_namespace}) }}"
+  register: occ_gateway_key_secret
+  changed_when: "'created' in occ_gateway_key_secret.stdout"
+
+# OpenShell's policy resolver cannot use the short .svc name, so the private Gateway host is the full cluster DNS name.
+- name: Read the cluster DNS domain
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      oc -n "$NAMESPACE" exec deployment/openclaw-enterprise-api -- cat /etc/resolv.conf |
+      awk '/^search / { for (i = 2; i <= NF; i++) if ($i ~ /^svc[.]/) { sub(/^svc[.]/, "", $i); print $i; exit } }'
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'NAMESPACE': occ_system_namespace}) }}"
+  register: occ_cluster_dns_domain
+  changed_when: false
+  failed_when: occ_cluster_dns_domain.rc != 0 or occ_cluster_dns_domain.stdout | trim | length == 0
+
+- name: Name the Envoy Service of the private Gateway
+  ansible.builtin.set_fact:
+    occ_envoy_service: "occ-gateway-{{ ((occ_system_namespace ~ '/oce-agent-gateways') | hash('sha256'))[:12] }}"
+
+- name: Record the private Gateway host
+  ansible.builtin.set_fact:
+    occ_private_gateway_host: "{{ occ_envoy_service }}.envoy-gateway-system.svc.{{ occ_cluster_dns_domain.stdout | trim }}"
+
+- name: Enable Gateway routing in the Helm values
+  ansible.builtin.command:
+    argv:
+      - yq
+      - -i
+      - >-
+        .gatewayRouting.enabled = true |
+        .gatewayRouting.gatewayClassName = "eg" |
+        .gatewayRouting.apiKeySecretName = "occ-private-gateway-key" |
+        .gatewayRouting.hostname = strenv(PRIVATE_GATEWAY_HOST)
+      - "{{ occ_input_directory }}/values.yaml"
+  environment:
+    PRIVATE_GATEWAY_HOST: "{{ occ_private_gateway_host }}"
+  changed_when: false
+
+- name: Apply the routing values to the OCE release
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - oce
+      - "{{ oce_release_checkout }}/deploy/helm/openclaw-enterprise"
+      - --namespace
+      - "{{ occ_system_namespace }}"
+      - -f
+      - "{{ occ_input_directory }}/values.yaml"
+      - --wait
+      - --timeout
+      - 7m
+  environment: "{{ occ_script_env }}"
+  changed_when: true
+
+- name: Wait for the Envoy data plane Deployment
+  ansible.builtin.command:
+    argv:
+      - oc
+      - -n
+      - envoy-gateway-system
+      - get
+      - deployments
+      - -l
+      - "gateway.envoyproxy.io/owning-gateway-namespace={{ occ_system_namespace }},gateway.envoyproxy.io/owning-gateway-name=oce-agent-gateways"
+      - -o
+      - "jsonpath={.items[0].metadata.name} {.items[0].spec.template.spec.serviceAccountName}"
+  environment: "{{ occ_script_env }}"
+  register: occ_envoy_dataplane
+  changed_when: false
+  until: occ_envoy_dataplane.rc == 0 and occ_envoy_dataplane.stdout.split() | length == 2
+  retries: 30
+  delay: 10
+
+- name: Grant nonroot-v2 to the Envoy data plane ServiceAccount
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      oc -n envoy-gateway-system create rolebinding eg-private-dataplane-nonroot
+      --role=eg-nonroot-v2 --serviceaccount="envoy-gateway-system:$ENVOY_SA"
+      --dry-run=client -o yaml | oc apply -f -
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'ENVOY_SA': occ_envoy_dataplane.stdout.split()[1]}) }}"
+  register: occ_envoy_rolebinding
+  changed_when: "'created' in occ_envoy_rolebinding.stdout or 'configured' in occ_envoy_rolebinding.stdout"
+
+- name: Wait for the Envoy data plane rollout
+  ansible.builtin.command:
+    argv: [oc, -n, envoy-gateway-system, rollout, status, "deployment/{{ occ_envoy_dataplane.stdout.split()[0] }}", --timeout=3m]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Read the pod network CIDR
+  ansible.builtin.command:
+    argv: [oc, get, network.config.openshift.io, cluster, -o, "jsonpath={.spec.clusterNetwork[0].cidr}"]
+  environment: "{{ occ_script_env }}"
+  register: occ_pod_network_cidr
+  changed_when: false
+  failed_when: occ_pod_network_cidr.rc != 0 or occ_pod_network_cidr.stdout | trim | length == 0
+
+- name: Set Gateway routing in the Installation
+  ansible.builtin.command:
+    argv:
+      - yq
+      - -i
+      - >-
+        .drivers.compute.configuration.gatewayRouting = {
+        "gatewayName":"oce-agent-gateways","gatewayNamespace":strenv(SYSTEM_NAMESPACE),
+        "envoyNamespace":"envoy-gateway-system","hostname":strenv(PRIVATE_GATEWAY_HOST)} |
+        del(.drivers.compute.configuration.network.gatewayClients) |
+        .drivers.compute.configuration.network.gatewayTrustedProxyCidrs = [strenv(POD_NETWORK_CIDR)]
+      - "{{ occ_input_directory }}/installation.yaml"
+  environment:
+    SYSTEM_NAMESPACE: "{{ occ_system_namespace }}"
+    PRIVATE_GATEWAY_HOST: "{{ occ_private_gateway_host }}"
+    POD_NETWORK_CIDR: "{{ occ_pod_network_cidr.stdout | trim }}"
+  changed_when: false
+
+- ansible.builtin.import_tasks: sync-installation.yml
+
+- name: Wait for the private Gateway to be programmed
+  ansible.builtin.command:
+    argv: [oc, -n, "{{ occ_system_namespace }}", wait, --for=condition=Programmed, gateway/oce-agent-gateways, --timeout=5m]
+  environment: "{{ occ_script_env }}"
+  changed_when: false

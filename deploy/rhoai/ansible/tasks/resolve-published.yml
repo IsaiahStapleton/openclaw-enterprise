@@ -1,0 +1,95 @@
+- name: Resolve the published images against the reviewed revision
+  vars:
+    occ_receipt_files: [images.env, published-images.json]
+  block:
+    - name: Stat the current image receipts
+      ansible.builtin.stat:
+        path: "{{ occ_input_directory }}/{{ item }}"
+        get_checksum: false
+      loop: "{{ occ_receipt_files }}"
+      register: occ_receipt_stats
+
+    - name: Back up the current image receipts
+      ansible.builtin.copy:
+        src: "{{ occ_input_directory }}/{{ item.item }}"
+        dest: "{{ occ_input_directory }}/{{ item.item }}.before-resolve"
+        remote_src: true
+        mode: "0600"
+      loop: "{{ occ_receipt_stats.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stat.exists
+
+    - name: Run resolve-images with the pinned tags
+      ansible.builtin.command:
+        argv: ["{{ occ_scripts_dir }}/resolve-images"]
+        chdir: "{{ oce_tooling_checkout }}"
+      environment: "{{ occ_script_env }}"
+      changed_when: true
+
+    - name: Read the resolved image receipt
+      ansible.builtin.slurp:
+        src: "{{ occ_input_directory }}/published-images.json"
+      register: occ_published_images
+
+    - name: Record the resolved OCE revision
+      ansible.builtin.set_fact:
+        occ_resolved_rev: "{{ (occ_published_images.content | b64decode | from_json).oceCommit | default('') }}"
+
+    - name: Assert the published images match the reviewed revision
+      ansible.builtin.assert:
+        that:
+          - occ_resolved_rev == occ_expected_rev
+        fail_msg: >-
+          The published images resolve to OCE {{ occ_resolved_rev }}, but the
+          reviewed occ_expected_rev is {{ occ_expected_rev }}. The previous
+          images.env and published-images.json were restored. Review the new
+          revision and update occ_expected_rev, or pin occ_controller_tag and
+          occ_runtime_tag to the reviewed release.
+        quiet: true
+
+    - name: Remove the receipt backups after a matching resolve
+      ansible.builtin.file:
+        path: "{{ occ_input_directory }}/{{ item }}.before-resolve"
+        state: absent
+      loop: "{{ occ_receipt_files }}"
+
+  rescue:
+    - name: Stat the receipt backups
+      ansible.builtin.stat:
+        path: "{{ occ_input_directory }}/{{ item }}.before-resolve"
+        get_checksum: false
+      loop: "{{ occ_receipt_files }}"
+      register: occ_receipt_backups
+
+    - name: Restore the backed-up image receipts
+      ansible.builtin.copy:
+        src: "{{ occ_input_directory }}/{{ item.item }}.before-resolve"
+        dest: "{{ occ_input_directory }}/{{ item.item }}"
+        remote_src: true
+        mode: "0600"
+      loop: "{{ occ_receipt_backups.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stat.exists
+
+    - name: Remove image receipts that did not exist before this run
+      ansible.builtin.file:
+        path: "{{ occ_input_directory }}/{{ item.item }}"
+        state: absent
+      loop: "{{ occ_receipt_stats.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: not item.stat.exists
+
+    - name: Remove the receipt backups after restoring them
+      ansible.builtin.file:
+        path: "{{ occ_input_directory }}/{{ item }}.before-resolve"
+        state: absent
+      loop: "{{ occ_receipt_files }}"
+
+    - name: Stop after the failed resolve
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_result.msg | default('resolve-images failed') }}
+          {{ ansible_failed_result.stderr | default('') }}

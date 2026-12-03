@@ -1,0 +1,57 @@
+# Brings the live Installation startup Secret in line with the saved installation.yaml and restarts OCC only when they differ.
+- name: Validate the Installation
+  ansible.builtin.command:
+    argv: ["{{ occ_scripts_dir }}/validate-installation", "{{ occ_input_directory }}/installation.yaml"]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Checksum the Installation the startup Secret holds
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      oc -n "$NAMESPACE" get secret occ-installation-startup -o 'jsonpath={.data.installation\.yaml}' |
+      base64 --decode | sha256sum | cut -d ' ' -f 1
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'NAMESPACE': occ_system_namespace}) }}"
+  register: occ_live_installation_checksum
+  changed_when: false
+
+- name: Checksum the saved Installation
+  ansible.builtin.stat:
+    path: "{{ occ_input_directory }}/installation.yaml"
+    checksum_algorithm: sha256
+  register: occ_saved_installation
+
+- name: Replace the Installation startup Secret and restart OCC
+  when: occ_saved_installation.stat.checksum != occ_live_installation_checksum.stdout | trim
+  block:
+    - name: Patch the Installation startup Secret
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          oc -n "$NAMESPACE" create secret generic occ-installation-startup
+          --from-file=installation.yaml="$OCC_INPUT_DIRECTORY/installation.yaml"
+          --dry-run=client -o json | jq '{data:.data}' |
+          oc -n "$NAMESPACE" patch secret occ-installation-startup --type=merge --patch-file=/dev/stdin
+        executable: /bin/bash
+      environment: "{{ occ_script_env | combine({'NAMESPACE': occ_system_namespace}) }}"
+      no_log: true
+
+    - name: Restart the API and worker
+      ansible.builtin.command:
+        argv:
+          - oc
+          - -n
+          - "{{ occ_system_namespace }}"
+          - rollout
+          - restart
+          - deployment/openclaw-enterprise-api
+          - deployment/openclaw-enterprise-worker
+      environment: "{{ occ_script_env }}"
+
+- name: Wait for the API and worker rollouts
+  ansible.builtin.command:
+    argv: [oc, -n, "{{ occ_system_namespace }}", rollout, status, "deployment/{{ item }}", --timeout=4m]
+  environment: "{{ occ_script_env }}"
+  loop: [openclaw-enterprise-api, openclaw-enterprise-worker]
+  changed_when: false

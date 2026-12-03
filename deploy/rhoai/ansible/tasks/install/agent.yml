@@ -1,0 +1,294 @@
+- name: Assert the Agent inputs
+  ansible.builtin.assert:
+    that:
+      - occ_agent_name | length > 0
+      - occ_model_api_key | length > 0
+    fail_msg: Set occ_agent_name and occ_model_api_key.
+  no_log: true
+
+- name: Read the OCC Namespace and tenant namespace
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      oc get namespaces -l openclaw.dev/namespace -o json |
+      jq -er '.items | if length == 1 then .[0] | [.metadata.labels["openclaw.dev/namespace"], .metadata.name] | join(" ")
+        else error("Expected exactly one OCC tenant namespace") end'
+    executable: /bin/bash
+  environment: "{{ occ_script_env }}"
+  register: occ_agent_scope
+  changed_when: false
+
+- name: Record the Agent scope
+  ansible.builtin.set_fact:
+    occ_namespace_id: "{{ occ_agent_scope.stdout.split()[0] }}"
+    occ_tenant_namespace: "{{ occ_agent_scope.stdout.split()[1] }}"
+    occ_agent_env: "{{ occ_env | combine({'OCC_NAMESPACE': occ_agent_scope.stdout.split()[0]}) }}"
+    occ_agent_dir: "{{ occ_input_directory }}/agents/{{ occ_agent_name }}"
+    occ_model_host: "{{ occ_model_base_url | urlsplit('hostname') if occ_model_base_url | length > 0 else 'api.openai.com' }}"
+    occ_model_custom: "{{ occ_model_base_url | length > 0 }}"
+
+- name: Create the Agent input directory
+  ansible.builtin.file:
+    path: "{{ occ_agent_dir }}"
+    state: directory
+    mode: "0700"
+
+# occ has no connection-template command, so the template goes through the HTTP API with the same service key.
+- name: List the Connection Templates
+  ansible.builtin.uri:
+    url: "{{ occ_url }}/connection-templates"
+    headers:
+      x-api-key: "{{ (lookup('ansible.builtin.file', occ_service_key_file) | from_json).data.key }}"
+    return_content: true
+  register: occ_templates
+  no_log: true
+  when: occ_model_custom
+
+# OCE renamed the template mode static_bearer to static; releases before the rename reject the new name with 400.
+- name: Create the Static Template for the model endpoint
+  ansible.builtin.uri:
+    url: "{{ occ_url }}/connection-templates"
+    method: POST
+    headers:
+      x-api-key: "{{ (lookup('ansible.builtin.file', occ_service_key_file) | from_json).data.key }}"
+    body_format: json
+    body:
+      mode: "{{ item }}"
+      displayName: "{{ occ_agent_name }} model endpoint"
+      destinations:
+        - host: "{{ occ_model_host }}"
+          port: 443
+          path: "{{ occ_model_base_url | urlsplit('path') }}/responses"
+          method: POST
+    status_code: [200, 201, 400]
+    return_content: true
+  register: occ_template_attempts
+  no_log: true
+  loop: [static, static_bearer]
+  when:
+    - occ_model_custom
+    - occ_templates.json.data | selectattr('displayName', 'equalto', occ_agent_name ~ ' model endpoint') | list | length == 0
+    - occ_template_attempts is not defined or occ_template_attempts.status | default(400) == 400
+
+- name: Record the created Static Template
+  ansible.builtin.set_fact:
+    occ_template_created: "{{ occ_template_attempts.results | selectattr('status', 'defined') | rejectattr('status', 'equalto', 400) | first | default({}) }}"
+  no_log: true
+  when: occ_model_custom
+
+- name: Assert the Static Template exists
+  ansible.builtin.assert:
+    that: >-
+      occ_template_created.json is defined or
+      occ_templates.json.data | selectattr('displayName', 'equalto', occ_agent_name ~ ' model endpoint') | list | length > 0
+    fail_msg: OCC rejected the Static Template for the model endpoint in both the static and static_bearer modes.
+  when: occ_model_custom
+
+- name: Record the Static Template ID
+  ansible.builtin.set_fact:
+    occ_template_id: >-
+      {{ occ_template_created.json.data.id if occ_template_created.json is defined else
+         (occ_templates.json.data | selectattr('displayName', 'equalto', occ_agent_name ~ ' model endpoint') | first).id }}
+  when: occ_model_custom
+
+- name: List the credential sources
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", credential-source, list, -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_sources
+  changed_when: false
+
+- name: Create the model credential source
+  when: occ_sources.stdout | from_json | selectattr('name', 'equalto', occ_agent_name ~ '-model') | list | length == 0
+  block:
+    - name: Write the credential source request
+      ansible.builtin.copy:
+        dest: "{{ occ_agent_dir }}/source-request.json"
+        mode: "0600"
+        content: >-
+          {{ ({'name': occ_agent_name ~ '-model', 'type': 'static', 'connectionTemplateId': occ_template_id, 'secret': occ_model_api_key}
+              if occ_model_custom else
+              {'name': occ_agent_name ~ '-model', 'type': 'static', 'provider_preset': 'openai', 'secret': occ_model_api_key}) | to_json }}
+      no_log: true
+
+    - name: Submit the credential source request
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", credential-source, create, --file, "{{ occ_agent_dir }}/source-request.json", -o, json]
+      environment: "{{ occ_agent_env }}"
+      register: occ_source_created
+      no_log: true
+  always:
+    - name: Remove the credential source request
+      ansible.builtin.file:
+        path: "{{ occ_agent_dir }}/source-request.json"
+        state: absent
+
+- name: Record the credential source ID
+  ansible.builtin.set_fact:
+    occ_source_id: >-
+      {{ (occ_source_created.stdout | from_json).id if occ_source_created.stdout is defined else
+         (occ_sources.stdout | from_json | selectattr('name', 'equalto', occ_agent_name ~ '-model') | first).id }}
+
+- name: List the Agents
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", agent, list, -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_agents
+  changed_when: false
+
+- name: Create the Configuration and Agent
+  when: occ_agents.stdout | from_json | selectattr('name', 'equalto', occ_agent_name) | list | length == 0
+  block:
+    - name: Write the Configuration
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          umask 077
+          jq --arg name "$NAME" --arg model "codex/$MODEL" '
+            .values.agents.entries.main.name = $name | .values.agents.entries.main.identity.name = $name |
+            .values.agents.defaults.model = $model |
+            .values.agents.defaults.models = {($model): {"agentRuntime": {"id": "codex"}}}' "$TEMPLATE" > "$TARGET"
+        executable: /bin/bash
+      environment:
+        NAME: "{{ occ_agent_name }}"
+        MODEL: "{{ occ_agent_model }}"
+        TEMPLATE: "{{ occ_manifests_dir }}/codex-luna-configuration.json"
+        TARGET: "{{ occ_agent_dir }}/configuration.json"
+
+    - name: Create the Configuration
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", configuration, create, --file, "{{ occ_agent_dir }}/configuration.json", -o, json]
+      environment: "{{ occ_agent_env }}"
+      register: occ_configuration_created
+
+    - name: Write the Agent request
+      ansible.builtin.copy:
+        dest: "{{ occ_agent_dir }}/agent.json"
+        mode: "0600"
+        content: >-
+          {{ {'name': occ_agent_name, 'configurationId': (occ_configuration_created.stdout | from_json).id,
+              'executionMode': 'dedicated',
+              'harnessAuth': {'method': 'credential_source', 'sourceId': occ_source_id},
+              'credentialSources': [{'sourceId': occ_source_id}]} | to_json }}
+
+    - name: Create the Agent
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", agent, create, --file, "{{ occ_agent_dir }}/agent.json", -o, json]
+      environment: "{{ occ_agent_env }}"
+      register: occ_agent_created
+
+- name: Record the Agent identity
+  ansible.builtin.set_fact:
+    occ_agent: >-
+      {{ (occ_agent_created.stdout | from_json) if occ_agent_created.stdout is defined else
+         (occ_agents.stdout | from_json | selectattr('name', 'equalto', occ_agent_name) | first) }}
+
+- name: Derive the Agent Kubernetes names
+  ansible.builtin.set_fact:
+    occ_agent_id: "{{ occ_agent.id }}"
+    occ_agent_suffix: "{{ (occ_agent.id | hash('sha256'))[:12] }}"
+    occ_agent_gateway_sa: "gateway-{{ (occ_agent.id | hash('sha256'))[:12] }}"
+
+- name: Read the Agent service principal
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", agent, get, "{{ occ_agent_id }}", -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_agent_detail
+  changed_when: false
+
+- name: List the IAM roles and access bindings
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", iam, "{{ item }}", list, -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_iam
+  changed_when: false
+  loop: [role, access-binding]
+
+- name: Create the credential source role
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      jq -n '{name: "Use an OpenShell credential source", permissions: [{action: "operate", resourceKind: "credential_source"}]}' |
+      "$OCC_BIN" iam role create --file /dev/stdin -o json
+    executable: /bin/bash
+  environment: "{{ occ_agent_env | combine({'OCC_BIN': occ_cli}) }}"
+  register: occ_role_created
+  when: occ_iam.results[0].stdout | from_json | selectattr('name', 'equalto', 'Use an OpenShell credential source') | list | length == 0
+
+- name: Record the role ID
+  ansible.builtin.set_fact:
+    occ_role_id: >-
+      {{ (occ_role_created.stdout | from_json).id if occ_role_created.stdout is defined else
+         (occ_iam.results[0].stdout | from_json | selectattr('name', 'equalto', 'Use an OpenShell credential source') | first).id }}
+
+- name: Bind the Agent to its credential source
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      jq -n --arg p "$PRINCIPAL" --arg r "$ROLE" --arg s "$SOURCE"
+      '{subjectKind: "identity", subjectId: $p, roleId: $r, resourceKind: "credential_source", resourceId: $s}' |
+      "$OCC_BIN" iam access-binding create --file /dev/stdin -o json
+    executable: /bin/bash
+  environment: >-
+    {{ occ_agent_env | combine({'OCC_BIN': occ_cli, 'ROLE': occ_role_id, 'SOURCE': occ_source_id,
+                                'PRINCIPAL': (occ_agent_detail.stdout | from_json).servicePrincipalId}) }}
+  when: >-
+    occ_iam.results[1].stdout | from_json
+    | selectattr('subjectId', 'equalto', (occ_agent_detail.stdout | from_json).servicePrincipalId)
+    | selectattr('resourceId', 'equalto', occ_source_id) | list | length == 0
+
+- name: Grant the Agent gateway its fixed-UID SCC
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      oc -n "$TENANT" create role oce-fixed-uid-1000-agent-gateway --verb=use \
+        --resource=securitycontextconstraints.security.openshift.io --resource-name=oce-fixed-uid-1000 \
+        --dry-run=client -o yaml | oc apply -f -
+      oc -n "$TENANT" create rolebinding "oce-fixed-uid-1000-$GATEWAY_SA" --role=oce-fixed-uid-1000-agent-gateway \
+        --serviceaccount="$TENANT:$GATEWAY_SA" --dry-run=client -o yaml | oc apply -f -
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'TENANT': occ_tenant_namespace, 'GATEWAY_SA': occ_agent_gateway_sa}) }}"
+  register: occ_scc_grant
+  changed_when: "'created' in occ_scc_grant.stdout or 'configured' in occ_scc_grant.stdout"
+
+- name: Admit the tenant namespace to the private Gateway
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      label="$(oc -n "$SYSTEM" get gateway oce-agent-gateways -o json |
+        jq -er '.spec.listeners[] | select(.name == "https") | .allowedRoutes.namespaces.selector.matchLabels["openclaw-enterprise.io/gateway"]')"
+      oc label namespace "$TENANT" "openclaw-enterprise.io/gateway=$label" --overwrite
+      oc -n "$TENANT" patch networkpolicy allow-gateway-ingress --type=merge -p '{"spec":{"ingress":[{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"envoy-gateway-system"}},"podSelector":{"matchLabels":{"gateway.envoyproxy.io/owning-gateway-namespace":"'"$SYSTEM"'","gateway.envoyproxy.io/owning-gateway-name":"oce-agent-gateways"}}}],"ports":[{"protocol":"TCP","port":8080}]}]}}'
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'SYSTEM': occ_system_namespace, 'TENANT': occ_tenant_namespace}) }}"
+  register: occ_tenant_routing
+  changed_when: "'not labeled' not in occ_tenant_routing.stdout or 'no change' not in occ_tenant_routing.stdout"
+
+- name: Read the Agent network policy
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", agent, policy, get, "{{ occ_agent_id }}", -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_agent_policy
+  changed_when: false
+
+- name: Allow the Codex executable to reach the model endpoint
+  when: (occ_agent_policy.stdout | from_json).policy.additions | default([]) | selectattr('host', 'equalto', occ_model_host) | list | length == 0
+  block:
+    - name: Enable policy editing
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", agent, policy, editing, "{{ occ_agent_id }}", --enabled=true]
+      environment: "{{ occ_agent_env }}"
+
+    - name: Save the model egress addition
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          version="$("$OCC_BIN" agent policy get "$AGENT" -o json | jq -er .policy.version)"
+          binary="$(yq -e '.sandboxNetworkPolicyCeiling[] | select(.host == strenv(MODEL_HOST)) | .binary' "$OCC_INPUT_DIRECTORY/installation.yaml" | head -n1)"
+          jq -n --argjson v "$version" --arg b "$binary" --arg h "$MODEL_HOST" \
+            '{expectedVersion: $v, additions: [{id: "model-egress", binary: $b, host: $h, ports: [{from: 443, to: 443}]}]}' |
+            "$OCC_BIN" agent policy update "$AGENT" --file /dev/stdin
+        executable: /bin/bash
+      environment: >-
+        {{ occ_agent_env | combine({'OCC_BIN': occ_cli, 'AGENT': occ_agent_id, 'MODEL_HOST': occ_model_host,
+                                    'OCC_INPUT_DIRECTORY': occ_input_directory}) }}

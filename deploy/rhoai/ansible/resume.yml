@@ -1,0 +1,18 @@
+- name: Resume an upgrade paused for a separate database migration
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - ansible.builtin.import_tasks: tasks/guard.yml
+    - ansible.builtin.import_tasks: tasks/resume.yml
+
+    - name: Show the next step
+      ansible.builtin.debug:
+        msg:
+          - "The Agents in {{ occ_stopped_agents_file }} are still stopped."
+          - "1. Re-save each Agent's model-egress policy addition with the new Codex binary path: deploy/rhoai/manifests/agents/README.md#allow-the-model-endpoint-for-the-agent"
+          - "2. Run: ansible-playbook redeploy.yml -e @VARS_FILE"
+      when: not (occ_auto_redeploy | bool)
+
+    - ansible.builtin.import_tasks: tasks/redeploy-agents.yml
+      when: occ_auto_redeploy | bool

@@ -1,0 +1,134 @@
+- name: Read the deployment inventory
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", installation, deployment-inventory, --output, json]
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  register: occ_stop_inventory
+  changed_when: false
+
+# The jq in UPGRADE.md writes a missing activeRevisionId as "null"; keep that spelling so redeploy refuses it.
+- name: Collect the running Agents
+  ansible.builtin.set_fact:
+    occ_running_agents: >-
+      {%- set lines = [] -%}
+      {%- for ns, agent in (occ_stop_inventory.stdout | from_json).namespaces | subelements('agents')
+          if agent.desiredRuntimeState == 'running' -%}
+      {%- set _ = lines.append([ns.id, agent.id, agent.activeRevisionId | default('null', true)] | join(' ')) -%}
+      {%- endfor -%}
+      {{ lines }}
+
+- name: Check for an earlier stopped-Agent record
+  ansible.builtin.stat:
+    path: "{{ occ_stopped_agents_file }}"
+  register: occ_stopped_agents_stat
+
+- name: Read the earlier stopped-Agent record
+  ansible.builtin.slurp:
+    src: "{{ occ_stopped_agents_file }}"
+  register: occ_stopped_agents_previous
+  when: occ_stopped_agents_stat.stat.exists
+
+# A re-run after a partial stop no longer sees already-stopped Agents as running, so earlier lines are kept verbatim.
+- name: Merge the running Agents into the record
+  ansible.builtin.set_fact:
+    occ_recorded_agents: "{{ occ_previous_lines + occ_new_lines }}"
+    occ_new_agents: "{{ occ_new_lines }}"
+    occ_changed_agents: >-
+      {{ occ_running_agents | zip(occ_running_keys) | selectattr('1', 'in', occ_previous_keys)
+         | map('first') | reject('in', occ_previous_normalized) | list }}
+  vars:
+    occ_previous_lines: >-
+      {{ ((occ_stopped_agents_previous.content | b64decode).splitlines() | reject('match', '^\s*$') | list)
+         if occ_stopped_agents_stat.stat.exists else [] }}
+    occ_previous_normalized: "{{ occ_previous_lines | map('split') | map('join', ' ') | list }}"
+    occ_previous_keys: >-
+      {{ occ_previous_lines | map('regex_replace', '^\s*(\S+)\s+(\S+).*$', '\1 \2') | list }}
+    occ_running_keys: >-
+      {{ occ_running_agents | map('regex_replace', '^(\S+) (\S+) .*$', '\1 \2') | list }}
+    occ_new_lines: >-
+      {{ occ_running_agents | zip(occ_running_keys) | rejectattr('1', 'in', occ_previous_keys)
+         | map('first') | list }}
+
+- name: Write the stopped-Agent record before any stop
+  ansible.builtin.copy:
+    dest: "{{ occ_stopped_agents_file }}"
+    content: "{{ (occ_recorded_agents + ['']) | join('\n') }}"
+    mode: "0600"
+
+- name: Show the stopped-Agent record
+  ansible.builtin.debug:
+    msg:
+      - "Record: {{ occ_stopped_agents_file }}"
+      - "Recorded lines (namespace agent revision): {{ occ_recorded_agents }}"
+      - "Added in this run: {{ occ_new_agents }}"
+      - "Running now: {{ occ_running_agents }}"
+
+- name: Warn about Agents whose active revision changed since the earlier record
+  ansible.builtin.debug:
+    msg: >-
+      The record keeps the earlier revision for these Agents, which now run a different one:
+      {{ occ_changed_agents }}. Edit {{ occ_stopped_agents_file }} before redeploy if the newer
+      revision's Harness overrides should be retained instead.
+  when: occ_changed_agents | length > 0
+
+- name: Stop each running Agent
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", agent, stop, --namespace, "{{ item.split()[0] }}", "{{ item.split()[1] }}"]
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  loop: "{{ occ_running_agents }}"
+  changed_when: true
+
+- name: Wait until every Agent has stopped
+  vars:
+    occ_stop_offenders: >-
+      {%- set inventory = (occ_stop_poll.stdout | from_json) if occ_stop_poll.rc == 0 else {'namespaces': []} -%}
+      {%- set lines = [] -%}
+      {%- for ns, agent in inventory.namespaces | subelements('agents')
+          if agent.desiredRuntimeState == 'running'
+          or (agent.desiredRuntimeState == 'stopped' and agent.activeRevisionId | default(none) is not none)
+          or agent.deploymentInProgress -%}
+      {%- set _ = lines.append(ns.id ~ ' ' ~ agent.id ~ ' (desiredRuntimeState=' ~ agent.desiredRuntimeState
+          ~ ', activeRevisionId=' ~ (agent.activeRevisionId | default('null', true))
+          ~ ', deploymentInProgress=' ~ agent.deploymentInProgress ~ ')') -%}
+      {%- endfor -%}
+      {{ lines }}
+  block:
+    - name: Poll the deployment inventory until no Agent is running, stopping, or deploying
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", installation, deployment-inventory, --output, json]
+        chdir: "{{ oce_release_checkout }}"
+      environment: "{{ occ_env }}"
+      register: occ_stop_poll
+      changed_when: false
+      failed_when: false
+      until: occ_stop_poll.rc == 0 and occ_stop_offenders | length == 0
+      retries: "{{ occ_stop_retries }}"
+      delay: "{{ occ_stop_delay }}"
+      ignore_errors: true
+
+    - name: Fail when the inventory could not be read
+      ansible.builtin.fail:
+        msg: >-
+          deployment-inventory failed (exit {{ occ_stop_poll.rc }}): {{ occ_stop_poll.stderr }}.
+          Agents may still be stopping; apply was not started.
+      when: occ_stop_poll.rc != 0
+
+    - name: Fail when Agents did not finish stopping
+      ansible.builtin.fail:
+        msg: >-
+          These Agents have not finished stopping after {{ occ_stop_retries }} polls
+          {{ occ_stop_delay }}s apart: {{ occ_stop_offenders }}. Apply was not started.
+          Re-run upgrade.yml once they settle; the record is kept and extended, never overwritten.
+      when: occ_stop_offenders | length > 0
+
+# UPGRADE.md: the inventory cannot see queued stop work for an Agent that never completed a first deployment.
+- name: Halt for a manual stop check on Agents without an active revision
+  ansible.builtin.fail:
+    msg: >-
+      Stop was requested for Agents that were running without an active revision:
+      {{ occ_new_agents | select('match', '.* null$') | list }}. The inventory cannot confirm their stop,
+      so apply was not started. Confirm their runtime has shut down, then re-run upgrade.yml; they are
+      no longer running, so the re-run continues to apply. redeploy.yml refuses their "null" lines: deploy
+      them by hand after the upgrade and remove those lines first.
+  when: occ_new_agents | select('match', '.* null$') | list | length > 0

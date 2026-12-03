@@ -1,0 +1,53 @@
+- name: Upgrade the OCE installation
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - ansible.builtin.import_tasks: tasks/guard.yml
+      tags: [always]
+    - ansible.builtin.import_tasks: tasks/prepare.yml
+      tags: [preflight]
+    - ansible.builtin.import_tasks: tasks/bind-installation.yml
+      tags: [preflight]
+    - ansible.builtin.import_tasks: tasks/plan.yml
+      tags: [preflight]
+
+    - name: Confirm the maintenance outage
+      ansible.builtin.pause:
+        prompt: |-
+          Upgrading to revision {{ occ_resolved_rev }} with profile {{ occ_profile }}.
+          This stops every running Agent, then installation upgrade apply stops the OCC API and worker.
+          Type yes to start the outage
+      register: occ_outage_answer
+      when: not (occ_confirm_outage | bool)
+      tags: [always]
+
+    - name: Stop unless the outage was confirmed
+      ansible.builtin.fail:
+        msg: Outage not confirmed; nothing was stopped. Pass -e occ_confirm_outage=true to skip the prompt.
+      when:
+        - not (occ_confirm_outage | bool)
+        - occ_outage_answer.user_input | default('') | trim != 'yes'
+      tags: [always]
+
+    - ansible.builtin.import_tasks: tasks/stop-agents.yml
+      tags: [stop]
+    # Before apply, so a failed OpenShell upgrade leaves the OCC API serving on the old release.
+    - ansible.builtin.import_tasks: tasks/install/openshell.yml
+      when: occ_upgrade_openshell | bool
+      tags: [openshell]
+    - ansible.builtin.import_tasks: tasks/apply.yml
+      tags: [apply]
+
+    - name: Show the next step
+      ansible.builtin.debug:
+        msg:
+          - "The upgrade finished and the Agents in {{ occ_stopped_agents_file }} are still stopped."
+          - "1. Re-save each Agent's model-egress policy addition with the new Codex binary path: deploy/rhoai/manifests/agents/README.md#allow-the-model-endpoint-for-the-agent"
+          - "2. Run: ansible-playbook redeploy.yml -e @VARS_FILE"
+      when: not (occ_auto_redeploy | bool)
+      tags: [apply]
+
+    - ansible.builtin.import_tasks: tasks/redeploy-agents.yml
+      when: occ_auto_redeploy | bool
+      tags: [redeploy]

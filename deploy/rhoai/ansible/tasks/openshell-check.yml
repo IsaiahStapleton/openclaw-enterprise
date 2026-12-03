@@ -1,0 +1,53 @@
+- name: Read the installed OpenShell gateway chart
+  ansible.builtin.shell:
+    cmd: set -o pipefail; helm -n openshell-system list --filter '^openshell-gateway$' -o json | jq -er '.[0].chart | sub("^openshell-"; "")'
+    executable: /bin/bash
+  environment: "{{ occ_script_env }}"
+  register: occ_openshell_installed
+  changed_when: false
+
+- name: Show the OpenShell gateway versions
+  ansible.builtin.debug:
+    msg: >-
+      OpenShell gateway: installed {{ occ_openshell_installed.stdout | trim }}, pinned {{ occ_openshell_chart_version }}.
+      {{ 'upgrade.yml will upgrade it after the Agents stop.' if occ_upgrade_openshell | bool
+         else 'It is left as it is; set occ_upgrade_openshell=true to upgrade it in the window.' }}
+
+- name: Refuse an OpenShell downgrade
+  ansible.builtin.assert:
+    that:
+      - occ_openshell_chart_version is version(occ_openshell_installed.stdout | trim, '>=')
+    fail_msg: >-
+      The installed OpenShell gateway ({{ occ_openshell_installed.stdout | trim }}) is newer than the pinned
+      {{ occ_openshell_chart_version }}. Leave occ_upgrade_openshell off.
+    quiet: true
+  when: occ_upgrade_openshell | bool
+
+# The upgrade replaces the release's values with the pinned gateway values, so settings added by hand (dashboard OIDC, mTLS) would be dropped silently.
+- name: Compare the live gateway values with the values the upgrade applies
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      export LC_ALL=C
+      leaves='del(.gateway.image, .sandboxRuntime.image, .supervisor.image)
+        | paths(scalars) as $p | "\($p | map(tostring) | join(".")) \(getpath($p) | tojson)"'
+      comm -3 \
+        <(helm -n openshell-system get values openshell-gateway -o json | jq -r "$leaves" | sort) \
+        <(yq -o=json '.' "$VALUES_FILE" | jq -r "$leaves" | sort) |
+        awk '{print $1}' | sort -u
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'VALUES_FILE': occ_manifests_dir ~ '/openshell-gateway-values.yaml'}) }}"
+  register: occ_openshell_values_drift
+  changed_when: false
+  when: occ_upgrade_openshell | bool
+
+- name: Refuse an OpenShell upgrade that would change the gateway's values
+  ansible.builtin.assert:
+    that:
+      - occ_openshell_values_drift.stdout | trim | length == 0
+    fail_msg: >-
+      The live openshell-gateway release and the values this upgrade applies differ in:
+      {{ occ_openshell_values_drift.stdout_lines | default([]) | join(', ') }}.
+      Upgrade the gateway by hand (deploy/rhoai/UPGRADE.md) and leave occ_upgrade_openshell off.
+    quiet: true
+  when: occ_upgrade_openshell | bool

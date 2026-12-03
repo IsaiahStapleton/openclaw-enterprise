@@ -1,0 +1,159 @@
+---
+# Removes what install.yml created. Destructive: Agents, their workspaces and the OCE database are deleted.
+- name: Tear down OpenClaw Enterprise
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment: "{{ occ_script_env }}"
+  tasks:
+    - name: Assert the required inputs
+      ansible.builtin.assert:
+        that:
+          - occ_input_directory is defined and occ_input_directory | length > 0
+          - oce_release_checkout is defined and oce_release_checkout | length > 0
+          - occ_confirm_teardown | default(false) | bool
+        fail_msg: Set occ_input_directory, oce_release_checkout and occ_confirm_teardown=true.
+
+    # The saved kubeconfig, not the shell's current context, decides which cluster is torn down.
+    - name: Read the target cluster
+      ansible.builtin.command:
+        argv: [oc, whoami, --show-server]
+      register: occ_teardown_server
+      changed_when: false
+
+    - name: Show the target cluster
+      ansible.builtin.debug:
+        msg: "Tearing down OCE on {{ occ_teardown_server.stdout }} (remove operators: {{ occ_teardown_operators }})"
+
+    # Tenant namespaces go first, while the OpenShell and Agent Sandbox controllers can still release their finalizers.
+    - name: Delete the tenant namespaces
+      ansible.builtin.command:
+        argv: [oc, delete, namespaces, -l, openclaw.dev/namespace, --ignore-not-found, --wait=true, --timeout=15m]
+      register: occ_teardown_tenants
+      changed_when: occ_teardown_tenants.stdout | length > 0
+
+    - name: Remove the OCE release and Console Route
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          if helm -n "$SYSTEM" status oce >/dev/null 2>&1; then
+            helm -n "$SYSTEM" uninstall oce --wait --timeout 7m
+          fi
+          oc -n "$SYSTEM" delete route --all --ignore-not-found
+          oc get namespaces -o name | { grep '^namespace/oce-installation-secrets-' || true; } |
+            xargs -r oc delete --ignore-not-found --wait=true --timeout=5m
+        executable: /bin/bash
+      environment: "{{ occ_script_env | combine({'SYSTEM': occ_system_namespace}) }}"
+      register: occ_teardown_release
+      changed_when: occ_teardown_release.stdout | length > 0
+
+    - name: Remove Envoy Gateway
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          if oc api-resources --api-group=gateway.networking.k8s.io -o name | grep -q '^gatewayclasses'; then
+            oc delete gatewayclass eg --ignore-not-found --timeout=3m
+          fi
+          if helm -n envoy-gateway-system status eg >/dev/null 2>&1; then
+            helm -n envoy-gateway-system uninstall eg --wait --timeout 5m
+          fi
+          if [ -f "$OCC_INPUT_DIRECTORY/envoy-gateway-crds.yaml" ]; then
+            oc delete -f "$OCC_INPUT_DIRECTORY/envoy-gateway-crds.yaml" --ignore-not-found --timeout=5m
+          fi
+          oc delete -f "$MANIFESTS/base/routing/envoy-controller-scc-rbac.yaml" --ignore-not-found
+          oc delete namespace envoy-gateway-system --ignore-not-found --wait=true --timeout=5m
+          # Helm hooks and the controller create these outside the release, so uninstall leaves them behind.
+          oc delete --ignore-not-found mutatingwebhookconfiguration envoy-gateway-topology-injector.envoy-gateway-system
+          oc delete --ignore-not-found clusterrole,clusterrolebinding eg-gateway-helm-certgen:envoy-gateway-system
+        executable: /bin/bash
+      environment: "{{ occ_script_env | combine({'MANIFESTS': occ_manifests_dir}) }}"
+      register: occ_teardown_envoy
+      changed_when: occ_teardown_envoy.stdout | length > 0
+
+    # The PostgresCluster is deleted before its namespace so the operator, not namespace deletion, releases the volumes.
+    - name: Remove PostgreSQL
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          if oc api-resources --api-group=postgres-operator.crunchydata.com -o name | grep -q '^postgresclusters'; then
+            oc -n openclaw-postgres delete postgrescluster --all --ignore-not-found --wait=true --timeout=5m
+          fi
+          oc delete namespace openclaw-postgres --ignore-not-found --wait=true --timeout=5m
+        executable: /bin/bash
+      register: occ_teardown_postgres
+      changed_when: occ_teardown_postgres.stdout | length > 0
+
+    # The admission overlay also declares the system Namespace, which is deleted in its own step below, so it is filtered out here.
+    - name: Remove OpenShell and the Agent Sandbox controller
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          if helm -n openshell-system status openshell-gateway >/dev/null 2>&1; then
+            helm -n openshell-system uninstall openshell-gateway --wait --timeout 5m
+          fi
+          oc delete namespace openshell-system --ignore-not-found --wait=true --timeout=5m
+          if [ -f "$OCC_INPUT_DIRECTORY/agent-sandbox-$SANDBOX_VERSION.yaml" ]; then
+            oc delete -f "$OCC_INPUT_DIRECTORY/agent-sandbox-$SANDBOX_VERSION.yaml" --ignore-not-found --timeout=5m
+          fi
+          oc delete --ignore-not-found \
+            -f "$MANIFESTS/base/openshell/openshell-runtimeclass.yaml" \
+            -f "$MANIFESTS/base/openshell/openshell-workspace-writer-clusterrole.yaml"
+          oc kustomize "$MANIFESTS/overlays/test/admission" | yq 'select(.kind != "Namespace")' |
+            oc delete -f - --ignore-not-found
+        executable: /bin/bash
+      environment: "{{ occ_script_env | combine({'MANIFESTS': occ_manifests_dir, 'SANDBOX_VERSION': occ_agent_sandbox_version}) }}"
+      register: occ_teardown_openshell
+      changed_when: occ_teardown_openshell.stdout | length > 0
+
+    - name: Remove the cert-manager operator and the operator CRDs
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          oc delete -f "$MANIFESTS/base/operators/cert-manager-operator.yaml" --ignore-not-found --wait=true --timeout=5m
+          oc delete namespace cert-manager --ignore-not-found --wait=true --timeout=5m
+          # OLM removes neither operands nor CRDs with a Subscription.
+          oc delete --ignore-not-found validatingwebhookconfiguration,mutatingwebhookconfiguration cert-manager-webhook
+          oc get clusterrole,clusterrolebinding -o name | { grep -E '/cert-manager-' || true; } | xargs -r oc delete --ignore-not-found
+          oc get crd -o name | { grep -E '[.](cert-manager[.]io|postgres-operator[.]crunchydata[.]com)$' || true; } |
+            xargs -r oc delete --ignore-not-found --timeout=5m
+        executable: /bin/bash
+      environment: "{{ occ_script_env | combine({'MANIFESTS': occ_manifests_dir}) }}"
+      register: occ_teardown_cert_manager
+      changed_when: occ_teardown_cert_manager.stdout | length > 0
+      when: occ_teardown_operators | bool
+
+    - name: Delete the system namespace
+      ansible.builtin.command:
+        argv: [oc, delete, namespace, "{{ occ_system_namespace }}", --ignore-not-found, --wait=true, --timeout=10m]
+      register: occ_teardown_system_namespace
+      changed_when: occ_teardown_system_namespace.stdout | length > 0
+
+    - name: Remove the OCE node labels
+      ansible.builtin.command:
+        argv: [oc, label, nodes, -l, oce-role, oce-role-]
+      register: occ_teardown_labels
+      changed_when: "'unlabeled' in occ_teardown_labels.stdout"
+
+    # Generated credentials and the Installation are archived, never deleted; a reinstall generates new ones.
+    # The kubeconfig and downloaded charts stay in place for that reinstall.
+    - name: Archive the generated inputs
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          umask 077
+          archive="$OCC_INPUT_DIRECTORY/archive-$(date -u +%Y%m%dT%H%M%SZ)"
+          keep='^(kubeconfig|openshell-charts|envoy-charts|archive-.*|agent-sandbox-.*[.]yaml|openshell-[0-9a-f]{40}([.]tar[.]gz)?)$'
+          moved=0
+          for entry in "$OCC_INPUT_DIRECTORY"/*; do
+            name="$(basename "$entry")"
+            if ! [[ "$name" =~ $keep ]]; then
+              mkdir -p "$archive"
+              mv "$entry" "$archive/"
+              moved=$((moved + 1))
+            fi
+          done
+          echo "archived=$moved"
+        executable: /bin/bash
+      environment: "{{ occ_script_env }}"
+      register: occ_teardown_archive
+      changed_when: "'archived=0' not in occ_teardown_archive.stdout"

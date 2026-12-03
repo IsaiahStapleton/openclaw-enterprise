@@ -1,0 +1,93 @@
+- name: Read the Installation from the OCC API
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", installation, get, --output, json]
+  environment: "{{ occ_env }}"
+  register: occ_installation_get
+  changed_when: false
+
+- name: Record the Installation ID
+  ansible.builtin.set_fact:
+    occ_installation_id: >-
+      {%- set installation = occ_installation_get.stdout | from_json -%}
+      {{- installation.get('id') if installation is mapping and installation.get('id') is string else '' -}}
+
+- name: Assert the Installation ID is an ins_ UUID v4
+  vars:
+    installation_id_pattern: '\Ains_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z'
+  ansible.builtin.assert:
+    that:
+      - occ_installation_id is search(installation_id_pattern)
+    fail_msg: "occ installation get returned no valid Installation ID; annotation unchanged."
+    quiet: true
+
+- name: Read values.yaml
+  ansible.builtin.slurp:
+    src: "{{ occ_input_directory }}/values.yaml"
+  register: occ_values_raw
+  no_log: true
+
+# values.yaml can hold credentials, so only the Secret name leaves this task; an empty result means invalid input.
+- name: Select the Installation Secret name from values.yaml
+  ansible.builtin.set_fact:
+    occ_installation_secret: >-
+      {%- set values = occ_values_raw.content | b64decode | from_yaml -%}
+      {%- set installation = values.get('installation') if values is mapping else '' -%}
+      {%- set name = installation.get('secretName') if installation is mapping else (none if installation is none else '') -%}
+      {{- 'occ-installation-startup' if name is none else (name if name is string else '') -}}
+  no_log: true
+
+- name: Assert the Installation Secret name is a DNS subdomain
+  vars:
+    dns_subdomain_pattern: '\A[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\Z'
+  ansible.builtin.assert:
+    that:
+      - occ_installation_secret | length <= 253
+      - occ_installation_secret is search(dns_subdomain_pattern)
+    fail_msg: "values.yaml installation.secretName is not a valid Secret name; annotation unchanged."
+    quiet: true
+
+- name: Read the current installation-id annotation on the Installation Secret
+  ansible.builtin.command:
+    argv:
+      - oc
+      - --namespace
+      - "{{ occ_system_namespace }}"
+      - get
+      - secret
+      - "{{ occ_installation_secret }}"
+      - --output
+      - 'jsonpath={.metadata.annotations.openclaw\.dev/installation-id}'
+  environment: "{{ occ_env }}"
+  register: occ_bound_installation
+  changed_when: false
+
+- name: Refuse to overwrite a different Installation ID
+  ansible.builtin.fail:
+    msg: >-
+      Secret {{ occ_system_namespace }}/{{ occ_installation_secret }} is bound
+      to {{ occ_bound_installation.stdout }}, but the OCC API reports
+      {{ occ_installation_id }}. Never overwrite it: reconcile the cluster and
+      bootstrap records first.
+  when:
+    - occ_bound_installation.stdout | length > 0
+    - occ_bound_installation.stdout != occ_installation_id
+
+- name: Report the Installation Secret is already bound
+  ansible.builtin.debug:
+    msg: "Secret {{ occ_system_namespace }}/{{ occ_installation_secret }} is already bound to {{ occ_installation_id }}."
+  when: occ_bound_installation.stdout == occ_installation_id
+
+# No --overwrite: oc then refuses if another writer set the annotation since the read above.
+- name: Bind the Installation Secret to the Installation ID
+  ansible.builtin.command:
+    argv:
+      - oc
+      - --namespace
+      - "{{ occ_system_namespace }}"
+      - annotate
+      - secret
+      - "{{ occ_installation_secret }}"
+      - "openclaw.dev/installation-id={{ occ_installation_id }}"
+  environment: "{{ occ_env }}"
+  when: occ_bound_installation.stdout | length == 0
+  changed_when: true

@@ -1,0 +1,133 @@
+- name: Assert the required variables are set
+  ansible.builtin.assert:
+    that:
+      - occ_input_directory | default('') | string | length > 0
+      - oce_release_checkout | default('') | string | length > 0
+    fail_msg: >-
+      Set occ_input_directory and oce_release_checkout in a private vars file
+      and pass it with -e @file (see vars.example.yml).
+    quiet: true
+
+- name: Assert the paths are absolute and the console host is a bare hostname
+  ansible.builtin.assert:
+    that:
+      - occ_input_directory is abs
+      - oce_release_checkout is abs
+      - "'/' not in occ_console_host"
+    fail_msg: >-
+      occ_input_directory and oce_release_checkout must be absolute paths, and
+      occ_console_host must be a hostname without a scheme or path.
+    quiet: true
+
+# Published images move with the registry, so their target must be a reviewed input.
+- name: Assert occ_expected_rev is a full lowercase commit
+  vars:
+    full_commit_pattern: '\A[0-9a-f]{40}\Z'
+  ansible.builtin.assert:
+    that:
+      - occ_expected_rev is string
+      - occ_expected_rev is search(full_commit_pattern)
+    fail_msg: "occ_expected_rev must be a 40-character lowercase OCE commit, got: {{ occ_expected_rev }}"
+    quiet: true
+
+- name: Check the required binaries are on PATH
+  ansible.builtin.command:
+    argv: [bash, -c, 'command -v -- "$1"', guard, "{{ item }}"]
+  loop: "{{ [ 'jq', 'yq', 'oc', 'go', 'git', 'curl', 'openssl', 'kubectl', 'helm', 'python3', 'node', 'pnpm', 'envsubst', 'sha256sum' ] }}"
+  changed_when: false
+
+- name: Stat the input directory
+  ansible.builtin.stat:
+    path: "{{ occ_input_directory }}"
+    get_checksum: false
+  register: occ_input_directory_stat
+  when: occ_guard_inputs | default(true)
+
+# install.yml creates the inputs, so it skips these checks. prepare-upgrade-profile refuses a group- or world-writable input directory, so fail before resolve-images rewrites anything.
+- name: Assert the input directory exists and is owner-only
+  ansible.builtin.assert:
+    that:
+      - occ_input_directory_stat.stat.exists
+      - occ_input_directory_stat.stat.isdir
+      - not occ_input_directory_stat.stat.wgrp
+      - not occ_input_directory_stat.stat.woth
+    fail_msg: "{{ occ_input_directory }} must be an existing directory with mode 700."
+    quiet: true
+  when: occ_guard_inputs | default(true)
+
+- name: Stat the private inputs the upgrade reads
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop: >-
+    {{ [occ_kubeconfig,
+        occ_input_directory ~ '/values.yaml',
+        occ_input_directory ~ '/installation.yaml',
+        occ_service_key_file]
+       + ([occ_ca_bundle] if occ_ca_bundle | length > 0 else []) }}
+  register: occ_input_files
+  when: occ_guard_inputs | default(true)
+
+- name: Assert the private inputs exist as regular files
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg
+    fail_msg: "Missing input file {{ item.item }}."
+    quiet: true
+  loop: "{{ occ_input_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: occ_guard_inputs | default(true)
+
+- name: Read the release checkout root
+  ansible.builtin.command:
+    argv: [git, -C, "{{ oce_release_checkout }}", rev-parse, --show-toplevel]
+  register: occ_release_toplevel
+  changed_when: false
+
+- name: Read the tooling checkout root
+  ansible.builtin.command:
+    argv: [git, -C, "{{ oce_tooling_checkout }}", rev-parse, --show-toplevel]
+  register: occ_tooling_toplevel
+  changed_when: false
+
+- name: Assert the release checkout is its own work tree root, separate from the tooling checkout
+  ansible.builtin.assert:
+    that:
+      - occ_release_toplevel.stdout == (oce_release_checkout | realpath)
+      - (occ_release_toplevel.stdout | realpath) != (occ_tooling_toplevel.stdout | realpath)
+    fail_msg: >-
+      oce_release_checkout must be the root of a separate clean release
+      checkout or git worktree, not {{ occ_tooling_toplevel.stdout }} (the
+      tooling checkout) or a subdirectory.
+    quiet: true
+
+- name: Read the release checkout status
+  ansible.builtin.command:
+    argv: [git, -C, "{{ oce_release_checkout }}", status, --porcelain, --untracked-files=all]
+  register: occ_release_status
+  changed_when: false
+
+- name: Assert the release checkout has no uncommitted or untracked changes
+  ansible.builtin.assert:
+    that:
+      - occ_release_status.stdout | length == 0
+    fail_msg: "{{ oce_release_checkout }} has local changes; use a clean release checkout:\n{{ occ_release_status.stdout }}"
+    quiet: true
+
+- name: Read the console host saved at install time
+  ansible.builtin.command:
+    argv: [yq, -e, .spec.host, "{{ occ_input_directory }}/console-route.yaml"]
+  register: occ_saved_console_host
+  changed_when: false
+  when:
+    - occ_guard_inputs | default(true)
+    - occ_console_host | length == 0
+
+- name: Use the saved console host
+  ansible.builtin.set_fact:
+    occ_console_host: "{{ occ_saved_console_host.stdout | trim }}"
+  when:
+    - occ_guard_inputs | default(true)
+    - occ_console_host | length == 0

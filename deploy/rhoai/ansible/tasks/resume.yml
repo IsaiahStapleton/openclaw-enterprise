@@ -1,0 +1,181 @@
+- name: Check for the run marker
+  ansible.builtin.stat:
+    path: "{{ occ_run_marker }}"
+  register: occ_resume_marker_stat
+
+- name: Read the run marker
+  ansible.builtin.slurp:
+    src: "{{ occ_run_marker }}"
+  register: occ_resume_marker_raw
+  when: occ_resume_marker_stat.stat.exists
+
+- name: Resolve the original run
+  ansible.builtin.set_fact:
+    occ_resume_marker: "{{ occ_marker }}"
+    occ_resume_run: "{{ occ_run_dir | default('', true) or occ_marker.evidenceDirectory | default('', true) }}"
+  vars:
+    occ_marker: >-
+      {{ (occ_resume_marker_raw.content | b64decode | from_json) if occ_resume_marker_stat.stat.exists else {} }}
+
+- name: Fail when the original run is unknown
+  ansible.builtin.fail:
+    msg: >-
+      No evidence directory is known. Pass -e occ_run_dir=PATH with the "Evidence:" path apply printed
+      (by default the newest occ-apply-*/evidence beside {{ occ_profile }}).
+  when: occ_resume_run | length == 0
+
+- name: Fail when occ_run_dir and the run marker disagree
+  ansible.builtin.fail:
+    msg: >-
+      occ_run_dir is {{ occ_run_dir }} but {{ occ_run_marker }} records
+      {{ occ_resume_marker.evidenceDirectory }}. Resolve which run is unfinished before resuming.
+  when:
+    - occ_run_dir | default('', true) | length > 0
+    - occ_resume_marker.evidenceDirectory | default('', true) | length > 0
+    - occ_run_dir != occ_resume_marker.evidenceDirectory
+
+- name: Fail when the expert options differ from the original apply
+  ansible.builtin.fail:
+    msg: >-
+      apply ran with expert options {{ occ_resume_marker.expertOptions }} but occ_apply_extra_args is
+      {{ occ_apply_extra_args | map('string') | list }}. UPGRADE.md requires the same options on migration
+      apply and resume; a mismatch is refused while the writers are stopped.
+  when:
+    - occ_resume_marker.expertOptions is defined
+    - occ_resume_marker.expertOptions != (occ_apply_extra_args | map('string') | list)
+
+- name: Show the recorded state of the original run
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", installation, upgrade, status, "{{ occ_resume_run }}"]
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  register: occ_resume_status
+  changed_when: false
+
+- name: Print the recorded state
+  ansible.builtin.debug:
+    var: occ_resume_status.stdout_lines
+
+# These are the markers occ installation upgrade status reads; the native script writes them in scripts/upgrade-production-images.
+- name: Check the run's completion and pause markers
+  ansible.builtin.stat:
+    path: "{{ occ_resume_run }}/{{ item }}"
+  loop: [completed, database-migration-handoff.json, helm-started]
+  register: occ_resume_markers
+
+- name: Summarize the run's markers
+  ansible.builtin.set_fact:
+    occ_resume_completed: "{{ occ_resume_markers.results[0].stat.exists }}"
+    occ_resume_paused: "{{ occ_resume_markers.results[1].stat.exists }}"
+    occ_resume_helm_started: "{{ occ_resume_markers.results[2].stat.exists }}"
+
+- name: Clear the run marker for a run that already completed
+  ansible.builtin.file:
+    path: "{{ occ_run_marker }}"
+    state: absent
+  when: occ_resume_completed | bool
+
+- name: Report a run that already completed
+  ansible.builtin.debug:
+    msg: "{{ occ_resume_run }} already records completion; nothing to resume. Run marker cleared."
+  when: occ_resume_completed | bool
+
+- name: Refuse a run that did not pause for a separate database migration
+  ansible.builtin.fail:
+    msg: >-
+      {{ occ_resume_run }} has no database-migration-handoff.json, so it did not stop at the separate database
+      migration pause. resume.yml automates only that path. Reconcile the interruption with
+      docs/guides/deploy/production-upgrade-recovery.md, then resume by hand from {{ oce_release_checkout }}:
+      {{ occ_cli }} installation upgrade resume {{ occ_resume_run | quote }} --profile {{ occ_profile | quote }}
+      --auto-approve{{ (' -- ' ~ (occ_apply_extra_args | map('quote') | join(' '))) if occ_apply_extra_args | length > 0 else '' }}
+      and delete {{ occ_run_marker }} once it reports completion.
+  when:
+    - not (occ_resume_completed | bool)
+    - not (occ_resume_paused | bool)
+
+- name: Refuse a run whose Helm submission already started
+  ansible.builtin.fail:
+    msg: >-
+      {{ occ_resume_run }} records helm-started, so migration apply refuses it and the next resume may need
+      recovery attestations only an operator can make. Follow "Reconcile Helm and migration" in
+      docs/guides/deploy/production-upgrade-recovery.md and resume by hand; delete {{ occ_run_marker }}
+      once the run reports completion.
+  when:
+    - not (occ_resume_completed | bool)
+    - occ_resume_paused | bool
+    - occ_resume_helm_started | bool
+
+- name: Apply and verify the separate database migration
+  ansible.builtin.command:
+    argv: >-
+      {{ [occ_cli, 'installation', 'upgrade', 'migration', 'apply', occ_resume_run,
+          '--profile', occ_profile, '--auto-approve']
+         + ((['--'] + occ_apply_extra_args | map('string') | list) if occ_apply_extra_args | length > 0 else []) }}
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  register: occ_migration_apply
+  changed_when: true
+  failed_when: false
+  when: not (occ_resume_completed | bool)
+
+- name: Show the migration apply output
+  ansible.builtin.debug:
+    msg:
+      - "Exit code: {{ occ_migration_apply.rc }}"
+      - "stdout: {{ occ_migration_apply.stdout_lines }}"
+      - "stderr: {{ occ_migration_apply.stderr_lines }}"
+  when: not (occ_resume_completed | bool)
+
+- name: Fail when the migration was not verified
+  ansible.builtin.fail:
+    msg: >-
+      migration apply exited {{ occ_migration_apply.rc }}; resume was not started. Keep the writers stopped
+      and the maintenance window open. Evidence directory: {{ occ_resume_run }}. Reconcile with
+      docs/guides/deploy/separate-database-upgrade.md, then run resume.yml again; repeating migration apply
+      with the same inputs is the documented retry.
+  when:
+    - not (occ_resume_completed | bool)
+    - occ_migration_apply.rc != 0
+
+- name: Resume the original upgrade
+  ansible.builtin.command:
+    argv: >-
+      {{ [occ_cli, 'installation', 'upgrade', 'resume', occ_resume_run,
+          '--profile', occ_profile, '--auto-approve', '--']
+         + (occ_apply_extra_args | map('string') | list) + ['--migration-history-checked'] }}
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  register: occ_resume_result
+  changed_when: true
+  failed_when: false
+  when: not (occ_resume_completed | bool)
+
+- name: Show the resume output
+  ansible.builtin.debug:
+    msg:
+      - "Exit code: {{ occ_resume_result.rc }}"
+      - "Evidence directory: {{ occ_resume_run }}"
+      - "stdout: {{ occ_resume_result.stdout_lines }}"
+      - "stderr: {{ occ_resume_result.stderr_lines }}"
+  when: not (occ_resume_completed | bool)
+
+- name: Fail when resume did not finish
+  ansible.builtin.fail:
+    msg: >-
+      resume exited {{ occ_resume_result.rc }}. The run marker {{ occ_run_marker }} is kept. Inspect with:
+      cd {{ oce_release_checkout }} && {{ occ_cli }} installation upgrade status {{ occ_resume_run | quote }}.
+      Then follow docs/guides/deploy/production-upgrade-recovery.md.
+  when:
+    - not (occ_resume_completed | bool)
+    - occ_resume_result.rc != 0
+
+- name: Clear the run marker after the resumed upgrade completed
+  ansible.builtin.file:
+    path: "{{ occ_run_marker }}"
+    state: absent
+  when: not (occ_resume_completed | bool)
+
+- name: Report the resumed upgrade
+  ansible.builtin.debug:
+    msg: "Upgrade completed after the separate database migration. Evidence: {{ occ_resume_run }}"
+  when: not (occ_resume_completed | bool)

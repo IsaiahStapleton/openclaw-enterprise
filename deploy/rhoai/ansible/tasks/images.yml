@@ -1,0 +1,35 @@
+- name: Resolve the published images against the reviewed revision
+  ansible.builtin.import_tasks: resolve-published.yml
+
+- name: Read the release checkout revision
+  ansible.builtin.command:
+    argv: [git, -C, "{{ oce_release_checkout }}", rev-parse, HEAD]
+  register: occ_release_head
+  changed_when: false
+
+- name: Check out the image revision in the release checkout
+  ansible.builtin.command:
+    argv: [git, -C, "{{ oce_release_checkout }}", checkout, --detach, "{{ occ_resolved_rev }}"]
+  when: occ_release_head.stdout != occ_resolved_rev
+  changed_when: true
+
+# validate-installation and the chart render load workspace code from the release checkout.
+- name: Install the release checkout's workspace dependencies
+  ansible.builtin.command:
+    argv: [pnpm, install, --frozen-lockfile]
+    chdir: "{{ oce_release_checkout }}"
+  register: occ_pnpm_install
+  changed_when: "'Already up to date' not in occ_pnpm_install.stdout"
+
+- name: Build occ from the release checkout
+  ansible.builtin.command:
+    argv: ["{{ occ_scripts_dir }}/build-occ"]
+    chdir: "{{ oce_tooling_checkout }}"
+  environment: "{{ occ_script_env }}"
+  changed_when: true
+
+- name: Show the pinned images
+  ansible.builtin.command:
+    argv: [cat, "{{ occ_input_directory }}/images.env"]
+  register: occ_images_env
+  changed_when: false

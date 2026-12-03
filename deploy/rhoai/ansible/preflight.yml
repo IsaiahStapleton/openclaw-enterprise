@@ -1,0 +1,9 @@
+- name: Prepare and check the OCE upgrade without an outage
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - ansible.builtin.import_tasks: tasks/guard.yml
+    - ansible.builtin.import_tasks: tasks/prepare.yml
+    - ansible.builtin.import_tasks: tasks/bind-installation.yml
+    - ansible.builtin.import_tasks: tasks/plan.yml

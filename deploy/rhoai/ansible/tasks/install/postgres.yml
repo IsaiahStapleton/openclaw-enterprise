@@ -1,0 +1,159 @@
+- name: Install the PostgreSQL Operator
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/operators/postgres-operator.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_postgres_operator_apply
+  changed_when: "'created' in occ_postgres_operator_apply.stdout or 'configured' in occ_postgres_operator_apply.stdout"
+
+- name: Read the PostgreSQL Operator CSV the Subscription pins
+  ansible.builtin.command:
+    argv: [yq, -e, 'select(.kind == "Subscription") | .spec.startingCSV', "{{ occ_manifests_dir }}/base/operators/postgres-operator.yaml"]
+  register: occ_postgres_csv
+  changed_when: false
+
+- name: Wait for the PostgreSQL Operator Subscription
+  ansible.builtin.command:
+    argv:
+      - oc
+      - -n
+      - openclaw-postgres
+      - wait
+      - "--for=jsonpath={.status.installedCSV}={{ occ_postgres_csv.stdout | trim }}"
+      - subscription/crunchy-postgres-operator
+      - --timeout=5m
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Wait for the PostgreSQL Operator CSV
+  ansible.builtin.command:
+    argv:
+      - oc
+      - -n
+      - openclaw-postgres
+      - wait
+      - "--for=jsonpath={.status.phase}=Succeeded"
+      - "csv/{{ occ_postgres_csv.stdout | trim }}"
+      - --timeout=5m
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Wait for the PostgresCluster API
+  ansible.builtin.command:
+    argv: [oc, wait, --for=condition=Established, crd/postgresclusters.postgres-operator.crunchydata.com, --timeout=30s]
+  environment: "{{ occ_script_env }}"
+  register: occ_postgres_crd
+  changed_when: false
+  until: occ_postgres_crd.rc == 0
+  retries: 30
+  delay: 10
+
+- name: Create the PostgreSQL cluster
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/database/postgres-cluster.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_postgres_cluster_apply
+  changed_when: "'created' in occ_postgres_cluster_apply.stdout or 'configured' in occ_postgres_cluster_apply.stdout"
+
+- name: Wait for the PostgreSQL primary Pod to exist
+  ansible.builtin.command:
+    argv:
+      - oc
+      - -n
+      - openclaw-postgres
+      - get
+      - pod
+      - -l
+      - "{{ occ_postgres_primary_selector }}"
+      - -o
+      - "jsonpath={.items[0].metadata.name}"
+  environment: "{{ occ_script_env }}"
+  register: occ_postgres_pod
+  changed_when: false
+  until: occ_postgres_pod.rc == 0 and occ_postgres_pod.stdout | trim | length > 0
+  retries: 60
+  delay: 5
+
+- name: Wait for the PostgreSQL primary Pod to be ready
+  ansible.builtin.command:
+    argv: [oc, -n, openclaw-postgres, wait, --for=condition=Ready, pod, -l, "{{ occ_postgres_primary_selector }}", --timeout=8m]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Generate the database and auth secrets once
+  ansible.builtin.shell:
+    cmd: umask 077; openssl rand -hex {{ item.bytes }} > "$TARGET"
+    executable: /bin/bash
+    creates: "{{ occ_input_directory }}/{{ item.name }}"
+  environment:
+    TARGET: "{{ occ_input_directory }}/{{ item.name }}"
+  loop:
+    - { name: occ-migrator-password, bytes: 24 }
+    - { name: occ-application-password, bytes: 24 }
+    - { name: occ-auth-secret, bytes: 32 }
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Check whether the database was already bootstrapped
+  ansible.builtin.command:
+    argv:
+      - oc
+      - -n
+      - openclaw-postgres
+      - exec
+      - "{{ occ_postgres_pod.stdout | trim }}"
+      - -c
+      - database
+      - --
+      - psql
+      - -U
+      - postgres
+      - -d
+      - postgres
+      - -X
+      - -At
+      - -c
+      - "select count(*) from pg_database where datname = 'openclaw_enterprise'"
+  environment: "{{ occ_script_env }}"
+  register: occ_database_exists
+  changed_when: false
+
+# The bootstrap SQL is for a fresh database only; the passwords reach psql on stdin so they stay out of process arguments.
+- name: Run the bootstrap SQL on a fresh database
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      {
+        printf "\\\\set migrator_password '%s'\n" "$(cat "$INPUTS/occ-migrator-password")"
+        printf "\\\\set application_password '%s'\n" "$(cat "$INPUTS/occ-application-password")"
+        cat "$BOOTSTRAP_SQL"
+      } | oc -n openclaw-postgres exec -i "$POSTGRES_POD" -c database -- \
+        psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 -f -
+    executable: /bin/bash
+  environment: >-
+    {{ occ_script_env | combine({'INPUTS': occ_input_directory,
+       'BOOTSTRAP_SQL': occ_manifests_dir ~ '/postgres-bootstrap.sql',
+       'POSTGRES_POD': occ_postgres_pod.stdout | trim}) }}
+  when: occ_database_exists.stdout | trim == '0'
+
+- name: Save the PostgreSQL CA certificate
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail; umask 077;
+      oc -n openclaw-postgres get secret oce-postgres-cluster-cert -o 'jsonpath={.data.ca\.crt}' |
+      base64 --decode > "$INPUTS/occ-database-ca.pem"
+    executable: /bin/bash
+    creates: "{{ occ_input_directory }}/occ-database-ca.pem"
+  environment: "{{ occ_script_env | combine({'INPUTS': occ_input_directory}) }}"
+
+- name: Write the database connection URLs
+  ansible.builtin.copy:
+    dest: "{{ occ_input_directory }}/{{ item.file }}"
+    content: >-
+      postgresql://{{ item.role }}:{{ lookup('ansible.builtin.file', occ_input_directory ~ '/' ~ item.password) | trim | urlencode }}@oce-postgres-primary.openclaw-postgres.svc:5432/openclaw_enterprise?sslmode=verify-full&sslrootcert=/etc/openclaw/database-ca/ca.pem
+    mode: "0600"
+  loop:
+    - { role: occ_migrator, password: occ-migrator-password, file: occ-migration-url }
+    - { role: occ_app, password: occ-application-password, file: occ-application-url }
+  loop_control:
+    label: "{{ item.file }}"
+  no_log: true

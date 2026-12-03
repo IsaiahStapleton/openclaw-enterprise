@@ -1,0 +1,134 @@
+- name: Check for an unfinished upgrade run
+  ansible.builtin.stat:
+    path: "{{ occ_run_marker }}"
+  register: occ_apply_marker_stat
+
+- name: Refuse to start apply over an unfinished upgrade run
+  ansible.builtin.fail:
+    msg: >-
+      {{ occ_run_marker }} records an upgrade run that has not finished. Recover it with resume.yml
+      or the recovery guide (docs/guides/deploy/production-upgrade-recovery.md) before a new apply.
+  when: occ_apply_marker_stat.stat.exists
+
+- name: Describe the upgrade run
+  ansible.builtin.set_fact:
+    occ_apply_marker:
+      startedAt: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+      sourceRevision: "{{ occ_resolved_rev }}"
+      profile: "{{ occ_profile }}"
+      expertOptions: "{{ occ_apply_extra_args | map('string') | list }}"
+      evidenceDirectory: null
+      applyExitCode: null
+
+- name: Write the run marker before apply starts
+  ansible.builtin.copy:
+    dest: "{{ occ_run_marker }}"
+    content: "{{ occ_apply_marker | to_nice_json }}"
+    mode: "0600"
+
+# Ansible gives the command no terminal, and the CLI exits 2 without one unless --auto-approve is passed; the outage gate replaced the prompt.
+- name: Run installation upgrade apply
+  ansible.builtin.command:
+    argv: >-
+      {{ [occ_cli, 'installation', 'upgrade', 'apply', '--profile', occ_profile, '--auto-approve']
+         + ((['--'] + occ_apply_extra_args | map('string') | list) if occ_apply_extra_args | length > 0 else []) }}
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  register: occ_apply_result
+  changed_when: true
+  failed_when: false
+
+# The CLI prints "Evidence: PATH" on stdout before the native upgrade starts (scripts/upgrade-production).
+- name: Read the evidence directory apply printed
+  ansible.builtin.set_fact:
+    occ_apply_evidence_dir: "{{ occ_evidence_lines[0] if occ_evidence_lines | length == 1 else '' }}"
+  vars:
+    occ_evidence_lines: >-
+      {{ occ_apply_result.stdout_lines | select('match', '^Evidence: /') | map('regex_replace', '^Evidence: ', '') | list }}
+
+- name: Record the evidence directory in the run marker
+  ansible.builtin.copy:
+    dest: "{{ occ_run_marker }}"
+    content: >-
+      {{ occ_apply_marker | combine({'evidenceDirectory': occ_apply_evidence_dir,
+         'applyExitCode': occ_apply_result.rc}) | to_nice_json }}
+    mode: "0600"
+  when: occ_apply_evidence_dir | length > 0
+
+- name: Show the apply output
+  ansible.builtin.debug:
+    msg:
+      - "Exit code: {{ occ_apply_result.rc }}"
+      - "Evidence directory: {{ occ_apply_evidence_dir | default('', true) or 'not printed' }}"
+      - "stdout: {{ occ_apply_result.stdout_lines }}"
+      - "stderr: {{ occ_apply_result.stderr_lines }}"
+
+# The CLI prints Evidence before starting the native upgrade, so a failure without it reserved no run to resume.
+- name: Clear the run marker when apply failed before starting a run
+  ansible.builtin.file:
+    path: "{{ occ_run_marker }}"
+    state: absent
+  when:
+    - occ_apply_result.rc not in [0, 3]
+    - occ_apply_evidence_dir | length == 0
+
+- name: Fail when apply refused before starting a run
+  ansible.builtin.fail:
+    msg: >-
+      apply exited {{ occ_apply_result.rc }} before printing an evidence directory, so no upgrade run
+      started. Correct the cause shown in the output and run upgrade.yml again.
+  when:
+    - occ_apply_result.rc not in [0, 3]
+    - occ_apply_evidence_dir | length == 0
+
+- name: Fail when apply stopped without finishing
+  ansible.builtin.fail:
+    msg: >-
+      apply exited {{ occ_apply_result.rc }}. Evidence directory: {{ occ_apply_evidence_dir }}.
+      The run marker {{ occ_run_marker }} is kept, so preflight and prepare stay blocked; do not re-render
+      the profile. Inspect with: cd {{ oce_release_checkout }} && {{ occ_cli }} installation upgrade status
+      {{ occ_apply_evidence_dir | quote }}. Then follow docs/guides/deploy/production-upgrade-recovery.md and
+      docs/guides/deploy/production-upgrade-command.md#recover-an-interrupted-run. resume.yml automates only the
+      separate database migration pause.
+  when:
+    - occ_apply_result.rc not in [0, 3]
+    - occ_apply_evidence_dir | length > 0
+
+- name: Fail when the evidence directory could not be read from apply output
+  ansible.builtin.fail:
+    msg: >-
+      apply exited {{ occ_apply_result.rc }} but its output did not contain exactly one "Evidence: PATH" line.
+      The run marker {{ occ_run_marker }} is kept without an evidence directory. Find the run's directory
+      (the newest occ-apply-*/evidence beside {{ occ_profile }}, or the "Evidence:" line in the output above),
+      confirm it with occ installation upgrade status, then pass it to resume.yml with -e occ_run_dir=PATH
+      if apply paused for a migration (exit 3).
+  when:
+    - occ_apply_result.rc in [0, 3]
+    - occ_apply_evidence_dir | length == 0
+
+- name: Clear the run marker after a completed upgrade
+  ansible.builtin.file:
+    path: "{{ occ_run_marker }}"
+    state: absent
+  when: occ_apply_result.rc == 0
+
+- name: Report the completed upgrade
+  ansible.builtin.debug:
+    msg: "Upgrade to {{ occ_resolved_rev }} completed. Evidence: {{ occ_apply_evidence_dir }}"
+  when: occ_apply_result.rc == 0
+
+- name: Stop at the separate database migration pause
+  ansible.builtin.fail:
+    msg: >-
+      apply paused for a separate database migration (exit 3) with the API and worker stopped. Keep the
+      maintenance window open. Evidence directory: {{ occ_apply_evidence_dir }}. Continue with:
+      ansible-playbook resume.yml -e @VARS_FILE -e occ_run_dir={{ occ_apply_evidence_dir | quote }}
+  when:
+    - occ_apply_result.rc == 3
+    - not (occ_auto_resume_migration | bool)
+
+- name: Continue through the separate database migration
+  ansible.builtin.import_tasks: resume.yml
+  when:
+    - occ_apply_result.rc == 3
+    - occ_auto_resume_migration | bool

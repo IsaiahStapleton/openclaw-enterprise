@@ -1,0 +1,198 @@
+- name: Check for prepared Helm values
+  ansible.builtin.stat:
+    path: "{{ occ_input_directory }}/values.yaml"
+    get_checksum: false
+  register: occ_values_stat
+
+# Bootstrap mode rewrites routing and proxy settings, so it runs only for a fresh input directory.
+- name: Prepare the Helm values, Installation and egress inputs
+  ansible.builtin.shell:
+    cmd: set -euo pipefail; source "$OCC_INPUT_DIRECTORY/images.env"; "$SCRIPTS/prepare-inputs" bootstrap
+    executable: /bin/bash
+    chdir: "{{ oce_tooling_checkout }}"
+  environment: >-
+    {{ occ_script_env | combine({'SCRIPTS': occ_scripts_dir, 'OCC_CONSOLE_HOST': occ_console_host,
+       'OCC_ADMIN_EMAIL': occ_admin_email}) }}
+  when: not occ_values_stat.stat.exists
+
+- name: Apply the control-plane egress policies
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_input_directory }}/{{ item }}"]
+  environment: "{{ occ_script_env }}"
+  loop:
+    - control-plane-postgres-egress.yaml
+    - control-plane-kube-api-egress.yaml
+  register: occ_egress_apply
+  changed_when: "'created' in occ_egress_apply.stdout or 'configured' in occ_egress_apply.stdout"
+
+# Bootstrap registers these credentials only on a fresh install and never returns them, so existing files are kept.
+- name: Generate the bootstrap administrator credentials once
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import json, os, secrets, sys
+        from pathlib import Path
+        os.umask(0o077)
+        root = Path(sys.argv[1])
+        key = 'occ_' + secrets.token_urlsafe(32)
+        for name, value in (
+            ('initial-admin-password', secrets.token_hex(24)),
+            ('initial-admin-service-key', key),
+            ('initial-admin-service-key.json', json.dumps({'data': {'key': key}})),
+        ):
+            with (root / name).open('x') as output:
+                output.write(value)
+      - "{{ occ_input_directory }}"
+    creates: "{{ occ_service_key_file }}"
+
+- name: Assert the values name the bootstrap credentials Secret
+  ansible.builtin.command:
+    argv: [yq, -e, '.bootstrap.credentials.secretName == "occ-bootstrap-credentials"', "{{ occ_input_directory }}/values.yaml"]
+  changed_when: false
+
+- name: Check whether the Installation already carries the OpenShell workspace
+  ansible.builtin.command:
+    argv:
+      - yq
+      - -e
+      - '.drivers.sandbox.configuration.gateway.operatorWorkspaceResources | length == 4'
+      - "{{ occ_input_directory }}/installation.yaml"
+  register: occ_workspace_merged
+  changed_when: false
+  failed_when: false
+
+# The deep merge resets the workspace resources and harness address, so it must not be repeated on a merged Installation.
+- name: Merge the OpenShell workspace into the Installation
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 077
+      helm template openshell-workspace "$OPEN_SHELL_CHART" \
+        --namespace openclaw-workspace-template \
+        -f "$MANIFESTS/openshell-workspace-values.yaml" \
+        > "$OCC_INPUT_DIRECTORY/openshell-workspace-rendered.yaml"
+      yq eval-all -o=json -I=0 '[.] | del(.[].metadata.namespace)' \
+        "$OCC_INPUT_DIRECTORY/openshell-workspace-rendered.yaml" \
+        > "$OCC_INPUT_DIRECTORY/openshell-workspace-resources.json"
+      export OPEN_SHELL_FRAGMENT="$MANIFESTS/openshell-installation-fragment.yaml"
+      export OPEN_SHELL_WORKSPACE_RESOURCES="$OCC_INPUT_DIRECTORY/openshell-workspace-resources.json"
+      yq -i '. *= load(strenv(OPEN_SHELL_FRAGMENT))' "$OCC_INPUT_DIRECTORY/installation.yaml"
+      OPENSHELL_SERVICE_IP="$(oc -n openshell-system get service openshell-gateway -o jsonpath='{.spec.clusterIP}')"
+      test -n "$OPENSHELL_SERVICE_IP"
+      export OPENSHELL_SERVICE_IP
+      yq -i '.drivers.compute.configuration.network.providerHarness.address = strenv(OPENSHELL_SERVICE_IP) |
+        .drivers.sandbox.configuration.gateway.operatorWorkspaceResources = load(strenv(OPEN_SHELL_WORKSPACE_RESOURCES))' \
+        "$OCC_INPUT_DIRECTORY/installation.yaml"
+      yq -e '.drivers.sandbox.configuration.gateway.operatorWorkspaceResources | length == 4' \
+        "$OCC_INPUT_DIRECTORY/installation.yaml"
+    executable: /bin/bash
+  environment: >-
+    {{ occ_script_env | combine({'MANIFESTS': occ_manifests_dir, 'OPEN_SHELL_CHART': occ_openshell_workspace_chart}) }}
+  when: occ_workspace_merged.rc != 0
+
+- name: Validate the Installation
+  ansible.builtin.command:
+    argv: ["{{ occ_scripts_dir }}/validate-installation", "{{ occ_input_directory }}/installation.yaml"]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Apply the OpenShell RuntimeClass and workspace writer role
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/openshell/{{ item }}"]
+  environment: "{{ occ_script_env }}"
+  loop:
+    - openshell-runtimeclass.yaml
+    - openshell-workspace-writer-clusterrole.yaml
+  register: occ_openshell_cluster_apply
+  changed_when: "'created' in occ_openshell_cluster_apply.stdout or 'configured' in occ_openshell_cluster_apply.stdout"
+
+# Created once and never replaced here: the chart reads the bootstrap Secret only on install, and later Installation changes patch their own Secret.
+- name: Create the system Secrets that do not exist yet
+  ansible.builtin.shell:
+    cmd: >-
+      oc -n "$NAMESPACE" get secret "$SECRET" -o name >/dev/null 2>&1 ||
+      oc -n "$NAMESPACE" create secret generic "$SECRET" {{ item.files | map('regex_replace', '^(.*)=(.*)$', '--from-file=\1="$INPUTS/\2"') | join(' ') }}
+    executable: /bin/bash
+  environment: >-
+    {{ occ_script_env | combine({'NAMESPACE': occ_system_namespace, 'SECRET': item.name, 'INPUTS': occ_input_directory}) }}
+  loop:
+    - name: occ-bootstrap-credentials
+      files: [admin-password=initial-admin-password, admin-service-key=initial-admin-service-key]
+    - name: occ-installation-startup
+      files: [installation.yaml=installation.yaml]
+    - name: occ-database
+      files: [application-url=occ-application-url, migration-url=occ-migration-url]
+    - name: occ-database-ca
+      files: [ca.pem=occ-database-ca.pem]
+    - name: occ-auth
+      files: [secret=occ-auth-secret]
+  loop_control:
+    label: "{{ item.name }}"
+  register: occ_secret_create
+  changed_when: "'created' in occ_secret_create.stdout"
+
+- name: Set the worker retry settings
+  ansible.builtin.command:
+    argv: [yq, -i, '.worker.maxAttempts = 30 | .worker.leaseDurationMs = 30000', "{{ occ_input_directory }}/values.yaml"]
+  changed_when: false
+
+- name: Render the OCE chart
+  ansible.builtin.shell:
+    cmd: >-
+      umask 077;
+      helm template oce "$OCE_CHECKOUT/deploy/helm/openclaw-enterprise"
+      --namespace "$NAMESPACE" -f "$OCC_INPUT_DIRECTORY/values.yaml"
+      > "$OCC_INPUT_DIRECTORY/oce-rendered.yaml"
+    executable: /bin/bash
+  environment: "{{ occ_script_env | combine({'NAMESPACE': occ_system_namespace}) }}"
+  changed_when: false
+
+# Not scoped to a namespace: the chart renders its own oce-installation-secrets-* Namespace. On a first install a
+# server dry run cannot place objects in that not-yet-created Namespace, so only those NotFound errors are accepted.
+- name: Dry-run the rendered chart against the cluster
+  ansible.builtin.command:
+    argv: [oc, apply, --dry-run=server, -f, "{{ occ_input_directory }}/oce-rendered.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_chart_dry_run
+  changed_when: false
+  failed_when: >-
+    occ_chart_dry_run.rc != 0 and
+    occ_chart_dry_run.stderr_lines | reject('search', 'namespaces "oce-installation-secrets-[0-9a-f]+" not found$') | list | length > 0
+
+- name: Install the OCE chart
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - oce
+      - "{{ oce_release_checkout }}/deploy/helm/openclaw-enterprise"
+      - --namespace
+      - "{{ occ_system_namespace }}"
+      - -f
+      - "{{ occ_input_directory }}/values.yaml"
+      - --wait
+      - --timeout
+      - 7m
+  environment: "{{ occ_script_env }}"
+  changed_when: true
+
+- name: Apply the Console Route
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_input_directory }}/console-route.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_console_route_apply
+  changed_when: "'created' in occ_console_route_apply.stdout or 'configured' in occ_console_route_apply.stdout"
+
+- name: Wait for the Console to answer
+  ansible.builtin.uri:
+    url: "https://{{ occ_console_host }}{{ item }}"
+    status_code: 200
+    ca_path: "{{ occ_ca_bundle if occ_ca_bundle | length > 0 else omit }}"
+  loop: [/healthz, /console/login]
+  register: occ_console_check
+  until: occ_console_check.status == 200
+  retries: 30
+  delay: 10

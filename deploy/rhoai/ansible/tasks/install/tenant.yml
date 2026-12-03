@@ -1,0 +1,36 @@
+- ansible.builtin.import_tasks: tenant-namespace.yml
+
+# OCC can ask OpenShell about a tenant namespace before OpenShell has admitted it, and treats that refusal as permanent.
+# A failed Namespace cannot be retried and its name stays reserved, so it is replaced once under another name.
+- name: Replace a Namespace that failed to provision
+  when: occ_namespace_status == 'failed'
+  block:
+    - name: Delete the failed Namespace
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", namespace, delete, "{{ occ_namespace_id }}"]
+      environment: "{{ occ_env }}"
+      changed_when: true
+
+    - name: Wait for the failed tenant namespace to be removed
+      ansible.builtin.command:
+        argv: [oc, get, namespaces, -l, openclaw.dev/namespace, -o, name]
+      environment: "{{ occ_script_env }}"
+      register: occ_failed_tenant
+      changed_when: false
+      until: occ_failed_tenant.stdout | trim | length == 0
+      retries: 60
+      delay: 5
+
+    - name: Create the replacement Namespace
+      ansible.builtin.command:
+        argv: ["{{ occ_cli }}", namespace, create, "{{ occ_namespace_retry_name }}"]
+      environment: "{{ occ_env }}"
+      changed_when: true
+
+- ansible.builtin.import_tasks: tenant-namespace.yml
+  when: occ_namespace_status == 'failed'
+
+- name: Stop unless the Namespace is ready
+  ansible.builtin.assert:
+    that: occ_namespace_status == 'ready'
+    fail_msg: "Namespace {{ occ_namespace_id }} is {{ occ_namespace_status }}; read the worker log before retrying."

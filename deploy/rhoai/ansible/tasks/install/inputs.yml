@@ -1,0 +1,70 @@
+- name: Assert the bootstrap administrator email is set
+  ansible.builtin.assert:
+    that:
+      - occ_admin_email | length > 0
+    fail_msg: Set occ_admin_email for the bootstrap administrator account.
+    quiet: true
+
+- name: Create the private input directory
+  ansible.builtin.file:
+    path: "{{ occ_input_directory }}"
+    state: directory
+    mode: "0700"
+
+- name: Check for a saved kubeconfig
+  ansible.builtin.stat:
+    path: "{{ occ_kubeconfig }}"
+    get_checksum: false
+  register: occ_kubeconfig_stat
+
+# The saved copy pins every later run to this cluster, whatever the shell's current context becomes.
+- name: Read the current kubeconfig context
+  ansible.builtin.command:
+    argv: [oc, config, view, --raw, --minify, --flatten]
+  register: occ_current_kubeconfig
+  changed_when: false
+  no_log: true
+  when: not occ_kubeconfig_stat.stat.exists
+
+- name: Save the kubeconfig for this installation
+  ansible.builtin.copy:
+    dest: "{{ occ_kubeconfig }}"
+    content: "{{ occ_current_kubeconfig.stdout }}\n"
+    mode: "0600"
+  no_log: true
+  when: not occ_kubeconfig_stat.stat.exists
+
+- name: Read the target cluster
+  ansible.builtin.command:
+    argv: [oc, whoami, --show-server]
+  environment: "{{ occ_script_env }}"
+  register: occ_cluster_server
+  changed_when: false
+
+- name: Check cluster administrator access
+  ansible.builtin.command:
+    argv: [oc, auth, can-i, "*", "*", --all-namespaces]
+  environment: "{{ occ_script_env }}"
+  register: occ_cluster_admin
+  changed_when: false
+  failed_when: occ_cluster_admin.stdout | trim != 'yes'
+
+- name: Read the cluster ingress domain
+  ansible.builtin.command:
+    argv: [oc, get, ingresses.config.openshift.io, cluster, -o, "jsonpath={.spec.domain}"]
+  environment: "{{ occ_script_env }}"
+  register: occ_apps_domain
+  changed_when: false
+  failed_when: occ_apps_domain.rc != 0 or occ_apps_domain.stdout | trim | length == 0
+
+- name: Derive the console host from the ingress domain
+  ansible.builtin.set_fact:
+    occ_console_host: "occ.{{ occ_apps_domain.stdout | trim }}"
+  when: occ_console_host | length == 0
+
+- name: Show the installation target
+  ansible.builtin.debug:
+    msg:
+      - "Cluster: {{ occ_cluster_server.stdout }}"
+      - "Console: https://{{ occ_console_host }}"
+      - "Inputs: {{ occ_input_directory }}"

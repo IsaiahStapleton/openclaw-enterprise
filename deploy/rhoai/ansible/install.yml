@@ -1,0 +1,33 @@
+- name: Install OpenClaw Enterprise on OpenShift
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  vars:
+    occ_guard_inputs: false
+  tasks:
+    - ansible.builtin.import_tasks: tasks/guard.yml
+      tags: [always]
+    - ansible.builtin.import_tasks: tasks/install/inputs.yml
+      tags: [always]
+    - ansible.builtin.import_tasks: tasks/install/cluster.yml
+      tags: [cluster]
+    - ansible.builtin.import_tasks: tasks/images.yml
+      tags: [images]
+    - ansible.builtin.import_tasks: tasks/install/openshell.yml
+      tags: [openshell]
+    - ansible.builtin.import_tasks: tasks/install/postgres.yml
+      tags: [postgres]
+    - ansible.builtin.import_tasks: tasks/install/control-plane.yml
+      tags: [control-plane]
+    - ansible.builtin.import_tasks: tasks/install/tenant.yml
+      tags: [tenant]
+    - ansible.builtin.import_tasks: tasks/install/routing.yml
+      tags: [routing]
+    - ansible.builtin.import_tasks: tasks/install/model-provider.yml
+      tags: [model-provider]
+    - ansible.builtin.import_tasks: tasks/install/agent.yml
+      when: occ_agent_name | length > 0
+      tags: [agent]
+    - ansible.builtin.import_tasks: tasks/install/agent-deploy.yml
+      when: occ_agent_name | length > 0
+      tags: [agent, agent-deploy]

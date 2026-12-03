@@ -1,0 +1,128 @@
+- name: Check for an unfinished upgrade run
+  ansible.builtin.stat:
+    path: "{{ occ_run_marker }}"
+  register: occ_redeploy_marker_stat
+
+- name: Refuse to redeploy while an upgrade run is unfinished
+  ansible.builtin.fail:
+    msg: >-
+      {{ occ_run_marker }} records an upgrade run that has not finished. Finish it with resume.yml or the
+      recovery guide before redeploying Agents.
+  when: occ_redeploy_marker_stat.stat.exists
+
+- name: Check for the stopped-Agent record
+  ansible.builtin.stat:
+    path: "{{ occ_stopped_agents_file }}"
+  register: occ_redeploy_record_stat
+
+- name: Fail when there is no stopped-Agent record
+  ansible.builtin.fail:
+    msg: >-
+      {{ occ_stopped_agents_file }} does not exist. upgrade.yml writes it when it stops the Agents, and a
+      completed redeploy renames it with a timestamp suffix.
+  when: not occ_redeploy_record_stat.stat.exists
+
+- name: Read the stopped-Agent record
+  ansible.builtin.slurp:
+    src: "{{ occ_stopped_agents_file }}"
+  register: occ_redeploy_record
+
+# The CLI silently skips retention for an empty --retain-harness-overrides value, and the recording step writes a missing revision as "null".
+- name: Parse the stopped-Agent record
+  ansible.builtin.set_fact:
+    occ_redeploy_lines: "{{ occ_lines | map('split') | map('join', ' ') | list }}"
+    occ_redeploy_invalid: >-
+      {{ occ_lines | reject('match', '^\s*\S+\s+\S+\s+rev_\S+\s*$') | list }}
+  vars:
+    occ_lines: >-
+      {{ (occ_redeploy_record.content | b64decode).splitlines() | reject('match', '^\s*$') | list }}
+
+- name: Refuse records without a usable revision
+  ansible.builtin.fail:
+    msg: >-
+      These lines in {{ occ_stopped_agents_file }} lack a namespace, Agent, and revision ID (rev_...):
+      {{ occ_redeploy_invalid }}. Deploying them would drop their Harness overrides. Deploy those Agents by
+      hand, remove their lines, and run redeploy.yml again. Nothing was deployed.
+  when: occ_redeploy_invalid | length > 0
+
+- name: Read the deployment inventory
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", installation, deployment-inventory, --output, json]
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  register: occ_redeploy_inventory
+  changed_when: false
+
+# Deploying over a running Agent creates another revision or is refused for a staged managed-credential revision, so a re-run skips them.
+- name: Select the recorded Agents that are not running
+  ansible.builtin.set_fact:
+    occ_redeploy_pending: >-
+      {{ occ_redeploy_lines | zip(occ_redeploy_lines | map('regex_replace', '^(\S+) (\S+) .*$', '\1 \2'))
+         | rejectattr('1', 'in', occ_active_keys) | map('first') | list }}
+    occ_redeploy_skipped: >-
+      {{ occ_redeploy_lines | zip(occ_redeploy_lines | map('regex_replace', '^(\S+) (\S+) .*$', '\1 \2'))
+         | selectattr('1', 'in', occ_active_keys) | map('first') | list }}
+  vars:
+    occ_active_keys: >-
+      {%- set keys = [] -%}
+      {%- for ns, agent in (occ_redeploy_inventory.stdout | from_json).namespaces | subelements('agents')
+          if agent.desiredRuntimeState == 'running' or agent.deploymentInProgress -%}
+      {%- set _ = keys.append(ns.id ~ ' ' ~ agent.id) -%}
+      {%- endfor -%}
+      {{ keys }}
+
+- name: Show the redeploy plan
+  ansible.builtin.debug:
+    msg:
+      - "Deploying (namespace agent revision): {{ occ_redeploy_pending }}"
+      - "Already running or deploying, skipped: {{ occ_redeploy_skipped }}"
+
+- name: Deploy each recorded Agent with its retained Harness overrides
+  ansible.builtin.command:
+    argv:
+      - "{{ occ_cli }}"
+      - agent
+      - deploy
+      - --namespace
+      - "{{ item.split()[0] }}"
+      - "{{ item.split()[1] }}"
+      - --retain-harness-overrides
+      - "{{ item.split()[2] }}"
+    chdir: "{{ oce_release_checkout }}"
+  environment: "{{ occ_env }}"
+  loop: "{{ occ_redeploy_pending }}"
+  register: occ_redeploy_results
+  changed_when: occ_redeploy_results.rc == 0
+  failed_when: false
+
+- name: Show the deploy results
+  ansible.builtin.debug:
+    msg: "{{ item.item }}: exit {{ item.rc }} {{ item.stdout_lines + item.stderr_lines }}"
+  loop: "{{ occ_redeploy_results.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Fail when any Agent was not deployed
+  ansible.builtin.fail:
+    msg: >-
+      These Agents were not deployed: {{ occ_redeploy_results.results | rejectattr('rc', 'equalto', 0)
+      | map(attribute='item') | list }}. {{ occ_stopped_agents_file }} is kept. Check each with
+      occ agent revisions before retrying: a lost reply can still create a revision. Re-running redeploy.yml
+      skips Agents that are already running.
+  when: occ_redeploy_results.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+
+- name: Retire the stopped-Agent record
+  ansible.builtin.command:
+    argv:
+      - mv
+      - --no-clobber
+      - --
+      - "{{ occ_stopped_agents_file }}"
+      - "{{ occ_stopped_agents_file }}.{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+  changed_when: true
+
+- name: Report the redeploy
+  ansible.builtin.debug:
+    msg: >-
+      Every recorded Agent is deployed or already running. Verify a model turn on each
+      (deploy/rhoai/manifests/agents/README.md#deploy-and-verify).

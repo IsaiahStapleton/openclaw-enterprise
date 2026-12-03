@@ -1,0 +1,31 @@
+- name: Check for an interrupted or in-flight upgrade run
+  ansible.builtin.stat:
+    path: "{{ occ_run_marker }}"
+    get_checksum: false
+  register: occ_run_marker_stat
+
+- name: Refuse to re-render the profile over an interrupted run
+  ansible.builtin.fail:
+    msg: >-
+      {{ occ_run_marker }} exists, so an upgrade run is interrupted or still
+      running. Re-rendering upgrade-profile.json now would drop images.runtime
+      and break its resume (UPGRADE.md). Finish it with resume.yml
+      (-e occ_run_dir=<evidence directory printed by apply>), or remove the
+      marker only after that run is finished or abandoned.
+  when: occ_run_marker_stat.stat.exists
+
+- ansible.builtin.import_tasks: images.yml
+
+- ansible.builtin.import_tasks: openshell-check.yml
+
+- name: Render the upgrade profile
+  ansible.builtin.command:
+    argv: ["{{ occ_scripts_dir }}/prepare-upgrade-profile"]
+    chdir: "{{ oce_tooling_checkout }}"
+  environment: "{{ occ_script_env }}"
+  register: occ_prepare_profile
+  changed_when: true
+
+- name: Show the rendered profile summary
+  ansible.builtin.debug:
+    var: occ_prepare_profile.stdout_lines

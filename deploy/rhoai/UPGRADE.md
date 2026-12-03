@@ -199,6 +199,30 @@ while read -r stopped_namespace stopped_agent stopped_revision; do
 done < "$OCC_INPUT_DIRECTORY/stopped-agents.txt"
 ```
 
+## Upgrade OpenShell
+
+The image upgrade does not touch the OpenShell gateway or the Agent Sandbox
+controller. When their pins in
+[step 2](README.md#2-install-openshell) change, upgrade them in the same
+window, after every Agent has stopped and before `apply`, so a failure leaves
+the OCC API serving on the old release:
+
+1. Run the step 2 commands again from the tooling checkout: apply the pinned
+   Agent Sandbox controller, package and verify the pinned gateway chart, and
+   run its `helm upgrade --install openshell-gateway`.
+2. Pass every values file the gateway release already carries. Helm replaces
+   the release's values with the files on the command line, so an upgrade
+   with `openshell-gateway-values.yaml` alone drops the dashboard OIDC
+   issuer and the mTLS overlay. For those gateways use the snapshot command
+   in [manifests/dashboard/README.md](manifests/dashboard/README.md) and the
+   mTLS values and post-renderer in
+   [manifests/openshift/openshell-mtls/README.md](manifests/openshift/openshell-mtls/README.md).
+3. Confirm the rollout and the `restricted-v2` SCC annotation as step 2 does,
+   then continue with `apply`.
+
+Agents redeployed after the upgrade start new sandboxes from the upgraded
+images.
+
 ## Immutable Installation Secrets
 
 When the Installation Secret is immutable and the upgrade changes Installation

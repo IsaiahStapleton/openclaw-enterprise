@@ -22,6 +22,9 @@ server:
 # (openshell#6076), fixing the sandbox network broker panic on RHEL 9 kernels that
 # every v0.1.10 rhaiv build still carries.
 gatewayConfig:
+  # OCC and the Agent Gateway reach the Harness through the gateway listener, which the chart leaves off on Kubernetes.
+  openshell.gateway:
+    enable_gateway_service_routing: true
   openshell.drivers.kubernetes:
     allowed_pod_labels:
       - openclaw.dev/*

@@ -1,0 +1,59 @@
+# Copy to a private file outside both checkouts and outside the input directory,
+# then pass it on every run: ansible-playbook install.yml -e @/secure/oce-vars.yml
+# Defaults are in group_vars/all/main.yml.
+
+occ_input_directory: /secure/occ
+oce_release_checkout: /secure/src/openclaw-enterprise-release
+# Bootstrap administrator account; install.yml only.
+occ_admin_email: admin@example.com
+# Reviewed full 40-character OCE commit the published images must resolve to.
+occ_expected_rev: "<reviewed full 40-character OCE commit>"
+
+# Images
+# Published image tags; they must resolve to occ_expected_rev.
+# occ_controller_tag: latest
+# occ_runtime_tag: latest
+
+# Install
+# Console host; empty derives occ.<cluster apps domain>.
+# occ_console_host: ""
+# Nodes to label control and agent; empty picks the first two ready amd64 workers by name.
+# occ_control_node: ""
+# occ_agent_node: ""
+# CA bundle for the Console and OCC API when their certificate is not publicly trusted.
+# occ_ca_bundle: /secure/occ-ca.pem
+# Name of the one replacement made when the bootstrap Namespace fails to provision.
+# occ_namespace_retry_name: default-2
+
+# First Agent (install.yml tags agent and agent-deploy)
+# Agent name; the first Agent stages are skipped while it is empty.
+# occ_agent_name: first-agent
+# Model API key, read at run time from a file outside the repository; never paste the key here.
+# occ_model_api_key: "{{ lookup('ansible.builtin.file', '~/.config/oce/model-key') }}"
+# Model, used as codex/<model>.
+# occ_agent_model: gpt-6-luna
+# Custom OpenAI-compatible endpoint; empty keeps the default OpenAI endpoint.
+# occ_model_base_url: https://models.example.com/v1
+# Protocol of the custom endpoint.
+# occ_model_protocol: openai-responses
+
+# Upgrade
+# Expert options passed after -- to apply, migration apply and resume; keep them identical across a run.
+# occ_apply_extra_args: ["--candidate-values", "/secure/candidate-values.yaml"]
+# Skip the interactive outage prompt in upgrade.yml.
+# occ_confirm_outage: false
+# Continue through a separate database migration pause inside upgrade.yml.
+# occ_auto_resume_migration: true
+# Redeploy the stopped Agents at the end of upgrade.yml; leave off when the runtime image changes.
+# occ_auto_redeploy: false
+# Upgrade the Agent Sandbox controller and the OpenShell gateway to the pins once the Agents have stopped.
+# occ_upgrade_openshell: false
+# Inventory polls, and seconds between them, while waiting for Agents to stop.
+# occ_stop_retries: 60
+# occ_stop_delay: 10
+# Evidence directory for resume.yml when the run marker does not record one.
+# occ_run_dir: ""
+
+# Teardown (pass -e occ_confirm_teardown=true on the command line instead of setting it here)
+# Remove the cert-manager Operator and the operator CRDs.
+# occ_teardown_operators: true

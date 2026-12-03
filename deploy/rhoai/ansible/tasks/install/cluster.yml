@@ -1,0 +1,111 @@
+- name: List the ready amd64 workers
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      oc get nodes -l kubernetes.io/arch=amd64,node-role.kubernetes.io/worker -o json |
+      jq -c '[.items[] | select(any(.status.conditions[]; .type == "Ready" and .status == "True"))
+        | select(.spec.unschedulable != true) | .metadata.name] | sort'
+    executable: /bin/bash
+  environment: "{{ occ_script_env }}"
+  register: occ_ready_workers
+  changed_when: false
+
+- name: Select the control and Agent nodes
+  vars:
+    occ_workers: "{{ occ_ready_workers.stdout | from_json }}"
+  ansible.builtin.set_fact:
+    occ_control_node_name: "{{ occ_control_node if occ_control_node | length > 0 else occ_workers[0] | default('') }}"
+    occ_agent_node_name: "{{ occ_agent_node if occ_agent_node | length > 0 else occ_workers[1] | default('') }}"
+
+- name: Assert two different nodes were selected
+  ansible.builtin.assert:
+    that:
+      - occ_control_node_name | length > 0
+      - occ_agent_node_name | length > 0
+      - occ_control_node_name != occ_agent_node_name
+    fail_msg: >-
+      The installation needs two different ready amd64 workers; found
+      {{ occ_ready_workers.stdout }}. Set occ_control_node and occ_agent_node.
+    quiet: true
+
+- name: Label the control and Agent nodes
+  ansible.builtin.command:
+    argv: [oc, label, node, "{{ item.node }}", "oce-role={{ item.role }}", --overwrite]
+  environment: "{{ occ_script_env }}"
+  loop:
+    - { node: "{{ occ_control_node_name }}", role: control }
+    - { node: "{{ occ_agent_node_name }}", role: agent }
+  register: occ_node_label
+  changed_when: "'not labeled' not in occ_node_label.stdout"
+
+- name: Install the cert-manager Operator
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/operators/cert-manager-operator.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_cert_manager_apply
+  changed_when: "'created' in occ_cert_manager_apply.stdout or 'configured' in occ_cert_manager_apply.stdout"
+
+- name: Read the cert-manager CSV the Subscription pins
+  ansible.builtin.command:
+    argv: [yq, -e, 'select(.kind == "Subscription") | .spec.startingCSV', "{{ occ_manifests_dir }}/base/operators/cert-manager-operator.yaml"]
+  register: occ_cert_manager_csv
+  changed_when: false
+
+- name: Wait for the cert-manager Operator
+  ansible.builtin.command:
+    argv:
+      - oc
+      - -n
+      - cert-manager-operator
+      - wait
+      - "--for=jsonpath={.status.installedCSV}={{ occ_cert_manager_csv.stdout | trim }}"
+      - subscription/openshift-cert-manager-operator
+      - --timeout=5m
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+# The CRD appears some time after the CSV installs, and oc wait fails at once on a missing resource.
+- name: Wait for the certificate API
+  ansible.builtin.command:
+    argv: [oc, wait, --for=condition=Established, crd/certificates.cert-manager.io, --timeout=30s]
+  environment: "{{ occ_script_env }}"
+  register: occ_certificate_crd
+  changed_when: false
+  until: occ_certificate_crd.rc == 0
+  retries: 30
+  delay: 10
+
+- name: Check for a prepared Console Route file
+  ansible.builtin.stat:
+    path: "{{ occ_input_directory }}/console-route.yaml"
+    get_checksum: false
+  register: occ_console_route_stat
+
+- name: Copy the Console Route template into the inputs
+  ansible.builtin.copy:
+    src: "{{ occ_manifests_dir }}/base/control-plane/console-route.yaml"
+    dest: "{{ occ_input_directory }}/console-route.yaml"
+    mode: "0600"
+  when: not occ_console_route_stat.stat.exists
+
+- name: Set the Console Route host
+  ansible.builtin.command:
+    argv:
+      - yq
+      - -i
+      - >-
+        .spec.host = strenv(OCC_CONSOLE_HOST) |
+        .spec.tls.termination = "edge" |
+        .spec.tls.insecureEdgeTerminationPolicy = "Redirect"
+      - "{{ occ_input_directory }}/console-route.yaml"
+  environment:
+    OCC_CONSOLE_HOST: "{{ occ_console_host }}"
+  when: not occ_console_route_stat.stat.exists
+  changed_when: true
+
+- name: Apply the fixed-UID admission stage
+  ansible.builtin.command:
+    argv: [oc, apply, -k, "{{ occ_manifests_dir }}/overlays/test/admission"]
+  environment: "{{ occ_script_env }}"
+  register: occ_admission_apply
+  changed_when: "'created' in occ_admission_apply.stdout or 'configured' in occ_admission_apply.stdout"

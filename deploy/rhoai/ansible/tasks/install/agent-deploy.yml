@@ -1,0 +1,21 @@
+- name: Deploy the Agent
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", agent, deploy, "{{ occ_agent_id }}", -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_agent_deploy
+
+# A revision that cannot converge is failed by OCC after 20 minutes, so the wait runs slightly longer.
+- name: Wait for the Agent deployment
+  ansible.builtin.command:
+    argv: ["{{ occ_cli }}", agent, deployment-status, "{{ occ_agent_id }}", -o, json]
+  environment: "{{ occ_agent_env }}"
+  register: occ_agent_deployment
+  changed_when: false
+  until: >-
+    occ_agent_deployment.rc == 0 and
+    (occ_agent_deployment.stdout | from_json).status in ['succeeded', 'failed', 'cancelled']
+  retries: 130
+  delay: 10
+  failed_when: >-
+    occ_agent_deployment.rc != 0 or
+    (occ_agent_deployment.stdout | from_json).status != 'succeeded'

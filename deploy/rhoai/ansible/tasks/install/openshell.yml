@@ -1,0 +1,124 @@
+- name: Create the chart directory
+  ansible.builtin.file:
+    path: "{{ occ_openshell_charts_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Download the pinned Agent Sandbox controller
+  ansible.builtin.get_url:
+    url: "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/{{ occ_agent_sandbox_version }}/sandbox.yaml"
+    dest: "{{ occ_input_directory }}/agent-sandbox-{{ occ_agent_sandbox_version }}.yaml"
+    checksum: "sha256:{{ occ_agent_sandbox_sha256 }}"
+    mode: "0600"
+
+- name: Install the Agent Sandbox controller
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_input_directory }}/agent-sandbox-{{ occ_agent_sandbox_version }}.yaml"]
+  environment: "{{ occ_script_env }}"
+  register: occ_agent_sandbox_apply
+  changed_when: "'created' in occ_agent_sandbox_apply.stdout or 'configured' in occ_agent_sandbox_apply.stdout"
+
+- name: Wait for the Agent Sandbox controller
+  ansible.builtin.command:
+    argv: [oc, -n, agent-sandbox-system, rollout, status, deployment/agent-sandbox-controller, --timeout=5m]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+# The gateway chart must come from the same midstream commit as the pinned images; the upstream chart is a different line.
+- name: Download the OpenShell gateway chart source
+  ansible.builtin.get_url:
+    url: "https://github.com/opendatahub-io/openshell/archive/{{ occ_openshell_chart_commit }}.tar.gz"
+    dest: "{{ occ_input_directory }}/openshell-{{ occ_openshell_chart_commit }}.tar.gz"
+    checksum: "sha256:{{ occ_openshell_chart_sha256 }}"
+    mode: "0600"
+
+- name: Package the OpenShell gateway chart
+  vars:
+    occ_openshell_source: "{{ occ_input_directory }}/openshell-{{ occ_openshell_chart_commit }}"
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      rm -rf "$SOURCE"
+      tar -xzf "$SOURCE.tar.gz" -C "$INPUTS" "$(basename "$SOURCE")/deploy/helm/openshell"
+      sed -i "s/^version: 0.0.0/version: $VERSION/; s/^appVersion: \"0.0.0\"/appVersion: \"$VERSION\"/" \
+        "$SOURCE/deploy/helm/openshell/Chart.yaml"
+      VERSION="$VERSION" yq -e '.version == strenv(VERSION) and .appVersion == strenv(VERSION)' \
+        "$SOURCE/deploy/helm/openshell/Chart.yaml"
+      helm package "$SOURCE/deploy/helm/openshell" --destination "$CHARTS"
+    executable: /bin/bash
+    creates: "{{ occ_openshell_chart }}"
+  environment:
+    SOURCE: "{{ occ_openshell_source }}"
+    INPUTS: "{{ occ_input_directory }}"
+    CHARTS: "{{ occ_openshell_charts_dir }}"
+    VERSION: "{{ occ_openshell_chart_version }}"
+
+- name: Pull the OpenShell workspace chart
+  ansible.builtin.command:
+    argv:
+      - helm
+      - pull
+      - oci://ghcr.io/nvidia/openshell/openshell-workspace
+      - --version
+      - "{{ occ_openshell_workspace_version }}"
+      - --destination
+      - "{{ occ_openshell_charts_dir }}"
+    creates: "{{ occ_openshell_workspace_chart }}"
+
+- name: Verify the OpenShell workspace chart checksum
+  ansible.builtin.stat:
+    path: "{{ occ_openshell_workspace_chart }}"
+    checksum_algorithm: sha256
+  register: occ_workspace_chart_stat
+  failed_when: occ_workspace_chart_stat.stat.checksum | default('') != occ_openshell_workspace_sha256
+
+- name: Create the OpenShell namespace
+  ansible.builtin.shell:
+    cmd: set -o pipefail; oc create namespace openshell-system --dry-run=client -o yaml | oc apply -f -
+    executable: /bin/bash
+  environment: "{{ occ_script_env }}"
+  register: occ_openshell_namespace
+  changed_when: "'created' in occ_openshell_namespace.stdout"
+
+# Without the controller egress policy the chart's default-deny egress blocks OCC from the gateway and Namespace provisioning never completes.
+- name: Apply the OpenShell network policies
+  ansible.builtin.command:
+    argv: [oc, apply, -f, "{{ occ_manifests_dir }}/base/openshell/{{ item }}"]
+  environment: "{{ occ_script_env }}"
+  loop:
+    - openshell-gateway-network-policy.yaml
+    - control-plane-openshell-egress.yaml
+  register: occ_openshell_policies
+  changed_when: "'created' in occ_openshell_policies.stdout or 'configured' in occ_openshell_policies.stdout"
+
+- name: Install the OpenShell gateway
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - openshell-gateway
+      - "{{ occ_openshell_chart }}"
+      - --namespace
+      - openshell-system
+      - -f
+      - "{{ occ_manifests_dir }}/openshell-gateway-values.yaml"
+      - --wait
+      - --timeout
+      - 7m
+  environment: "{{ occ_script_env }}"
+  changed_when: true
+
+- name: Wait for the OpenShell gateway
+  ansible.builtin.command:
+    argv: [oc, -n, openshell-system, rollout, status, statefulset/openshell-gateway, --timeout=3m]
+  environment: "{{ occ_script_env }}"
+  changed_when: false
+
+- name: Read the gateway Pod's SCC
+  ansible.builtin.command:
+    argv: [oc, -n, openshell-system, get, pod, openshell-gateway-0, -o, 'jsonpath={.metadata.annotations.openshift\.io/scc}']
+  environment: "{{ occ_script_env }}"
+  register: occ_openshell_scc
+  changed_when: false
+  failed_when: occ_openshell_scc.stdout | trim != 'restricted-v2'
