@@ -144,10 +144,11 @@
         cmd: |
           set -euo pipefail
           umask 077
-          jq --arg name "$NAME" --arg model "codex/$MODEL" '
+          jq --arg name "$NAME" --arg model "codex/$MODEL" --arg id "$MODEL" '
             .values.agents.entries.main.name = $name | .values.agents.entries.main.identity.name = $name |
             .values.agents.defaults.model = $model |
-            .values.agents.defaults.models = {($model): {"agentRuntime": {"id": "codex"}}}' "$TEMPLATE" > "$TARGET"
+            .values.agents.defaults.models = {($model): {"agentRuntime": {"id": "codex"}}} |
+            .values.models.providers.codex.models = [{"id": $id, "name": $id}]' "$TEMPLATE" > "$TARGET"
         executable: /bin/bash
       environment:
         NAME: "{{ occ_agent_name }}"
